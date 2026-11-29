@@ -15,20 +15,24 @@ import { OriginalPageOcr, type OriginalOcrSource } from './OriginalPageOcr';
 import { throwIfAborted } from '../utils/importErrors';
 import type { Translations } from '../utils/i18n';
 import type { BookItem } from '../utils/libraryDatabase';
+import type { OcrPageResult, OcrRawBox } from '../utils/ocrTypes';
 import type { ReaderPrefs } from '../utils/readerPreferences';
 import type { ReaderTools } from '../utils/readingTools';
 import { installPdfJsCompat } from '../utils/pdfjsCompat';
 import { splitSentences } from '../utils/sentences';
 import { needsTranslation } from '../utils/translation';
 import {
+  alignPdfTextToInk,
   computePdfPageLayout,
-  computePdfRubyOverlays,
   computeVisiblePageWindow,
   groupPdfTextContent,
+  keepOcrOutsidePdfText,
+  layoutPdfRubyPage,
+  pdfTextForAnnotation,
   lineForPage,
   pageForLine,
   type PdfRawTextItem,
-  type PdfRubyOverlayToken,
+  type PdfRubyPlacement,
   type PdfTextGroup,
   type PdfTextSpanMeta,
   type PdfZoomMode,
@@ -193,7 +197,10 @@ function PdfPageView({
 
   const [rawDims, setRawDims] = useState(defaultDims);
   const [textState, setTextState] = useState<PageTextState | null>(null);
-  const [rubyOverlaysState, setRubyOverlaysState] = useState<{ key: string; items: PdfRubyOverlayToken[] }>({
+  const [rubyOverlaysState, setRubyOverlaysState] = useState<{
+    key: string;
+    items: Array<PdfRubyPlacement & { readingWidthEm: number }>;
+  }>({
     key: '',
     items: [],
   });
@@ -204,6 +211,7 @@ function PdfPageView({
   const pageProxyRef = useRef<PdfPageLike | null>(null);
   const rubyCacheRef = useRef<Map<string, ScriptLine[]>>(new Map());
   const textStateRef = useRef<PageTextState | null>(null);
+  const alignedTextStateRef = useRef<PageTextState | null>(null);
 
   const [pageTranslations, setPageTranslations] = useState<Array<{ source: string; translated?: string; failed?: boolean }>>([]);
   const [trRetrySeq, setTrRetrySeq] = useState(0);
@@ -396,11 +404,20 @@ function PdfPageView({
         }
 
         const q = (searchQuery || '').trim().toLowerCase();
+        const textLayerBounds = textLayerEl.getBoundingClientRect();
         for (let k = 0; k < tl.textDivs.length && k < strItemIndices.length; k += 1) {
           const itemIdx = strItemIndices[k];
           const div = tl.textDivs[k];
           const meta = grouped.spanMetaByItemIndex.get(itemIdx);
           if (meta) {
+            // PDF.js already applied the font ascent, text scaling and rotation to this span.
+            const rect = div.getBoundingClientRect();
+            if (textLayerBounds.width > 0 && textLayerBounds.height > 0 && rect.width > 0 && rect.height > 0) {
+              meta.xPct = (rect.left - textLayerBounds.left) / textLayerBounds.width * 100;
+              meta.yPct = (rect.top - textLayerBounds.top) / textLayerBounds.height * 100;
+              meta.widthPct = rect.width / textLayerBounds.width * 100;
+              meta.heightPct = rect.height / textLayerBounds.height * 100;
+            }
             div.dataset.itemIdx = String(itemIdx);
             div.dataset.pdfGroup = String(meta.groupIndex);
             if (q && (isSearchPage || grouped.groups[meta.groupIndex]?.text.toLowerCase().includes(q))) {
@@ -472,28 +489,53 @@ function PdfPageView({
     const validGroups = textState.groups.filter(g => g.text.trim().length > 0);
     if (validGroups.length === 0) return;
 
+    let cancelled = false;
+    const applyReadings = (lines: ScriptLine[]) => {
+      if (cancelled) return;
+      if (alignedTextStateRef.current !== textState && lines.some(line => line.tokens.some(token => token.ruby))) {
+        const canvas = canvasRef.current;
+        let pixels: ImageData | undefined;
+        try {
+          if (canvas?.width && canvas.height && !renderTaskRef.current) {
+            pixels = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
+          }
+        } catch {
+          // The selectable text geometry still gives a fallback if pixels are unavailable.
+        }
+        alignPdfTextToInk(validGroups, pixels);
+        alignedTextStateRef.current = textState;
+      }
+      const context = document.createElement('canvas').getContext('2d');
+      if (context) context.font = '500 20px system-ui, "Noto Sans JP", sans-serif';
+      const widths = new Map<string, number>();
+      const items = layoutPdfRubyPage(validGroups, lines).map(overlay => {
+        let readingWidthEm = widths.get(overlay.ruby);
+        if (readingWidthEm === undefined) {
+          const width = context?.measureText(overlay.ruby).width ?? 0;
+          readingWidthEm = width > 0 ? width / 20 : Array.from(overlay.ruby).length;
+          widths.set(overlay.ruby, readingWidthEm);
+        }
+        return { ...overlay, readingWidthEm };
+      });
+      setRubyOverlaysState({ key: activeRubyKey, items });
+    };
+
     const cached = rubyCacheRef.current.get(activeRubyKey);
     if (cached) {
-      const overlays = validGroups.flatMap((group, idx) => computePdfRubyOverlays(group, cached[idx]));
-      let cancelled = false;
-      void Promise.resolve().then(() => {
-        if (!cancelled) setRubyOverlaysState({ key: activeRubyKey, items: overlays });
-      });
+      queueMicrotask(() => applyReadings(cached));
       return () => {
         cancelled = true;
       };
     }
 
-    let cancelled = false;
     const abortCtrl = new AbortController();
-    const joined = validGroups.map(g => g.text.replace(/\r?\n/g, ' ')).join('\n');
+    const joined = validGroups.map(group => pdfTextForAnnotation(group.text).text).join('\n');
 
     void annotateText(joined, abortCtrl.signal)
       .then(lines => {
         if (cancelled) return;
         rubyCacheRef.current.set(activeRubyKey, lines);
-        const overlays = validGroups.flatMap((group, idx) => computePdfRubyOverlays(group, lines[idx]));
-        setRubyOverlaysState({ key: activeRubyKey, items: overlays });
+        applyReadings(lines);
       })
       .catch(() => undefined);
 
@@ -595,6 +637,8 @@ function PdfPageView({
   };
 
   const ocrReady = textState !== null;
+  const filterOcrLine = useCallback((box: OcrRawBox, page: OcrPageResult) =>
+    keepOcrOutsidePdfText(box, page, textState?.groups ?? []), [textState]);
   const ocrSources = useMemo<OriginalOcrSource[]>(() => ocrReady ? [{
     pageKey: `pdf:page:${pageNumber}`,
     async rasterize(signal) {
@@ -617,8 +661,6 @@ function PdfPageView({
     },
   }] : [], [doc, pageNumber, ocrReady]);
 
-  const rubyFontPx = Math.max(9, Math.min(13, Math.round(10 * Math.sqrt(metrics.scale))));
-
   return (
     <div ref={setRef} data-pdf-page-wrapper={pageNumber} className="flex flex-col items-center">
       <div
@@ -638,23 +680,28 @@ function PdfPageView({
         </>}
         {visibleRubyOverlays.length > 0 && (
           <div className="uku-pdf-ruby-layer" aria-hidden="true">
-            {visibleRubyOverlays.map((ov, idx) => (
-              <span
+            {visibleRubyOverlays.map((ov, idx) => {
+              const inlinePx = ov.vertical ? metrics.cssHeight : metrics.cssWidth;
+              const crossPx = ov.vertical ? metrics.cssWidth : metrics.cssHeight;
+              const gap = 0.7;
+              const fontSize = Math.min(
+                14,
+                ov.fontHeightPt * metrics.scale * 0.43,
+                ov.crossRoomPct * crossPx / 100 - gap * 2,
+                ov.inlineRoomPct * inlinePx / 100 * 0.96 / ov.readingWidthEm,
+              );
+              if (fontSize < 5.5) return null;
+              return <ruby
                 key={`${pageNumber}-${idx}-${ov.surface}`}
-                className="uku-pdf-ruby-pill"
-                style={{
-                  left: ov.vertical ? `${Math.min(96, ov.xPct + ov.widthPct)}%` : `${ov.xPct}%`,
-                  top: ov.vertical ? `${ov.yPct}%` : `${Math.max(0, ov.yPct - 1.55)}%`,
-                  minWidth: ov.vertical ? undefined : `${ov.widthPct}%`,
-                  fontSize: `${rubyFontPx}px`,
-                }}
+                className="uku-pdf-reading"
+                data-vertical={ov.vertical || undefined}
+                style={ov.vertical
+                  ? { left: `calc(${ov.crossAnchorPct}% + ${gap}px)`, top: `${ov.inlineCenterPct}%`, fontSize }
+                  : { left: `${ov.inlineCenterPct}%`, bottom: `calc(${100 - ov.crossAnchorPct}% + ${gap}px)`, fontSize }}
               >
-                <ruby>
-                  <span style={{ fontSize: 0, color: 'transparent' }}>{ov.surface}</span>
-                  <rt>{ov.ruby}</rt>
-                </ruby>
-              </span>
-            ))}
+                <rt>{ov.ruby}</rt>
+              </ruby>;
+            })}
           </div>
         )}
         {shouldKeep && ocrReady && (
@@ -662,7 +709,7 @@ function PdfPageView({
             automatic={(textState?.nonWhitespaceLength ?? 0) < 10} controls={ocrControls}
             showRuby={prefs.showRuby} rubyType={rubyType} annotationRevision={annotationRevision}
             annotateText={annotateText} bilingual={prefs.bilingual} tools={tools} searchQuery={searchQuery}
-            onLookup={onLookup} t={t} />
+            filterOcrLine={textState?.groups.length ? filterOcrLine : undefined} onLookup={onLookup} t={t} />
         )}
         {renderPageOverlay && (
           <div className="pointer-events-none absolute inset-0 z-[4]">
@@ -801,6 +848,7 @@ export const PdfOriginalReader = forwardRef<PdfOriginalReaderHandle, PdfOriginal
             data,
             cMapUrl: `${base}cmaps/`,
             standardFontDataUrl: `${base}standard_fonts/`,
+            wasmUrl: `${base}wasm/`,
             cMapPacked: true,
             isEvalSupported: false,
           });

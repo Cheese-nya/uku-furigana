@@ -26,6 +26,8 @@ export interface OcrRawBox {
   predCharCount?: number;
   /** Character boundaries along the line, in fractions of this box. */
   glyphEdges?: number[];
+  /** Ink edges across the line, from left to right or top to bottom, in fractions of this box. */
+  inkAcross?: [number, number];
 }
 
 export interface OcrPageResult {

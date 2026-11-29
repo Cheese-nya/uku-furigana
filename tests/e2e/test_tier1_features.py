@@ -578,10 +578,16 @@ class TestTier1Features(BaseE2ETestCase):
         sess.upload_library_files(self.fixtures.text_styled_pdf)
         sess.confirm_import_preview()
         sess.open_book_in_reader("吾輩は猫である")
-        page.locator("section ruby rt").first.wait_for(state="visible", timeout=20_000)
-        rt_count = page.locator("section ruby rt").count()
+        readings = page.locator("section .uku-pdf-ruby-layer rt")
+        readings.first.wait_for(state="visible", timeout=20_000)
+        rt_count = readings.count()
         self.assertGreater(rt_count, 0)
-        hira_sample = page.locator("section ruby rt").first.inner_text()
+        self.assertTrue(readings.evaluate_all(
+            """nodes => nodes.every(rt => [rt, rt.closest('ruby')].every(
+                el => getComputedStyle(el).backgroundColor === 'rgba(0, 0, 0, 0)'
+            ))"""
+        ))
+        hira_sample = readings.first.inner_text()
 
         ruby_btn = page.locator('.reader-capsule button[aria-label="显示注音"], .reader-capsule button[aria-label="Show Ruby"]').first
         ruby_btn.click()
@@ -863,7 +869,8 @@ class TestTier1Features(BaseE2ETestCase):
         sess.open_book_in_reader("Legacy PDF Book")
         canvas = page.locator('[data-testid="reader-script-canvas"]')
         canvas.wait_for(state="visible", timeout=15_000)
-        self.assertIn("吾輩は猫である", canvas.inner_text())
+        page.get_by_test_id("reader-legacy-fallback-notice").wait_for(state="visible")
+        self.assertIn("吾輩は猫である", sess.extract_reader_base_text())
         self.assertNoPageErrors(sess)
 
     @e2e_meta(1, "F7", "T1-F7-03")

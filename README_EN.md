@@ -37,6 +37,7 @@ Pick your platform on the [Releases](https://github.com/Cheese-nya/uku-furigana/
 | **Windows** | `Uku-Furigana-vX.Y.Z-windows.exe` | Portable single-file desktop app |
 | **macOS (Apple Silicon)** | `Uku-Furigana-vX.Y.Z-macos-arm64.dmg` | Desktop app for M1 / M2 / M3 / M4 Macs |
 | **macOS (Intel)** | `Uku-Furigana-vX.Y.Z-macos-x86_64.dmg` | Desktop app for Intel x86_64 Macs |
+| **Linux** | `uku-furigana-*.pkg.tar.zst` / `Uku-Furigana-vX.Y.Z-linux.tar.gz` | [Install on Arch-based and other distributions](docs/LINUX.md) |
 | **Android** | `Uku-Furigana-vX.Y.Z.apk` | Android 7.0 or later |
 | **Web** | `Uku-Furigana-web-vX.Y.Z.zip` | Static web bundle you can host yourself |
 | **iOS** | — | Native shell is done; store release in preparation |

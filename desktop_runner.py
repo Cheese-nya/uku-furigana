@@ -1,5 +1,5 @@
 """
-Uku Furigana (浮く) - Native Standalone Windows Desktop Launcher
+Uku Furigana (浮く) - Desktop Launcher
 Bundles static Next.js export with built-in HTTP server & PyWebView Window mode.
 """
 
@@ -769,6 +769,9 @@ def default_data_dir(base=None):
         base = Path(base)
     elif sys.platform == 'darwin':
         base = Path.home() / 'Library' / 'Application Support'
+    elif sys.platform.startswith('linux'):
+        xdg_data = Path(os.environ.get('XDG_DATA_HOME', ''))
+        base = xdg_data if xdg_data.is_absolute() else Path.home() / '.local' / 'share'
     else:
         base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local' / 'share')
     root = base / 'UkuFurigana'
@@ -1292,6 +1295,8 @@ class Api:
         return read_log_tail(self._logs_dir / LOG_FILENAME)
 
     def update_download(self, args):
+        if sys.platform.startswith('linux'):
+            return {'success': False, 'error': 'unsupported-platform'}
         try:
             spec = validate_update_args(args)
         except ValueError as error:
@@ -1318,7 +1323,7 @@ class Api:
 
     def update_apply(self):
         try:
-            if sys.platform == 'darwin':
+            if sys.platform != 'win32':
                 return {'success': False, 'error': 'unsupported-platform'}
             if not getattr(sys, 'frozen', False):
                 return {'success': False, 'error': 'not-frozen'}
@@ -1454,7 +1459,10 @@ def main():
         _write_startup_error(data_dir, f"Error: HTTP server failed to start on port {port}\n")
         sys.exit(1)
 
+    linux = sys.platform.startswith('linux')
     url = f"http://127.0.0.1:{port}/?desktop=1"
+    if linux:
+        url += '&update=manual'
 
     # Use PyWebView for a stable, dedicated application window with Native Save Dialog API bridge
     logger.info('Serving %s on port %s', web_dir, port)
@@ -1467,7 +1475,7 @@ def main():
     if debug_port.isdigit():
         webview.settings['REMOTE_DEBUGGING_PORT'] = int(debug_port)
     try:
-        webview.start(private_mode=False, storage_path=str(Path(data_dir) / 'webview'))
+        webview.start(gui='gtk' if linux else None, private_mode=False, storage_path=str(Path(data_dir) / 'webview'))
     finally:
         logger.info('Window closed, exiting')
 

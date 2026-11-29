@@ -27,3 +27,8 @@ test('every iOS MARKETING_VERSION matches package.json', () => {
   assert.ok(versions.length > 0, 'project.pbxproj must declare MARKETING_VERSION');
   for (const v of versions) assert.equal(v, version);
 });
+
+test('Arch PKGBUILD uses the Linux archive for the current version', () => {
+  const match = read('packaging/linux/PKGBUILD').match(/^_version=(.+)$/m);
+  assert.equal(match?.[1], version);
+});

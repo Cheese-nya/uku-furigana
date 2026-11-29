@@ -1,3 +1,24 @@
+# 🎏 浮く Uku Furigana V1.9.0-rc.3 发布说明 (Release Notes)
+
+## Linux
+
+- 新增 Linux 桌面版，内置日语词典和本地 OCR 模型。Arch Linux、CachyOS 可下载 `uku-furigana-1.9.0rc3-1-any.pkg.tar.zst`，运行 `sudo pacman -U ./uku-furigana-1.9.0rc3-1-any.pkg.tar.zst` 后从应用菜单启动。
+- 其他 Linux 发行版可使用 `Uku-Furigana-v1.9.0-rc.3-linux.tar.gz`。运行环境与启动方式见 [Linux 安装说明](https://github.com/Cheese-nya/uku-furigana/blob/v1.9.0-rc.3/docs/LINUX.md)。
+
+## 阅读器
+
+- PDF 原版视图按印刷字形对齐假名，修正 PDF 隐藏文字层多余空格造成的偏移和误读。
+- 扫描页的假名使用透明底。横排显示在正文上方，竖排显示在正文右侧。混合 PDF 已有可选文字的区域只显示一层注音。
+- 补齐 PDF 图像解码资源，改善 JBIG2 扫描书页的渲染。
+
+## English
+
+- Added a Linux desktop build, a native pacman package for Arch Linux and CachyOS, and a tarball for other distributions. The bundles include Japanese dictionaries and local OCR models.
+- Aligned original-layout PDF furigana to printed glyphs and corrected readings affected by spaces in extracted text.
+- Kept OCR furigana transparent and filtered duplicate readings where a mixed PDF has selectable text. Included the decoder assets needed for JBIG2 scanned pages.
+
+---
+
 # 🎏 浮く Uku Furigana V1.9.0-rc.2 发布说明 (Release Notes)
 
 ## 改进与修复

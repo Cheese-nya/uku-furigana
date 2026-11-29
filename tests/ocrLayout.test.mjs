@@ -114,6 +114,21 @@ test('deduplicateOcrLines keeps the whole line and drops overlapping partial det
   assert.deepEqual(deduplicateOcrLines([partial, full, next]), [full, next]);
 });
 
+test('deduplicateOcrLines drops a detected region covering two separately detected columns', () => {
+  const line = { x: 40, y: 12, width: 24, height: 220, text: '日本語の縦組み', confidence: 0.94, vertical: true };
+  const columns = [line, { ...line, x: 76 }];
+  const paragraph = { ...line, width: 60, text: '日本語日本語', confidence: 0.99 };
+  assert.deepEqual(deduplicateOcrLines([paragraph, ...columns]), columns);
+});
+
+test('deduplicateOcrLines drops a horizontal region enclosing vertical columns and keeps the horizontal heading', () => {
+  const line = { x: 40, y: 52, width: 24, height: 220, text: '日本語の縦組み', confidence: 0.94, vertical: true };
+  const columns = [line, { ...line, x: 76 }, { ...line, x: 112 }];
+  const region = { ...line, width: 290, text: '段全体の誤認識', confidence: 0.99, vertical: false };
+  const heading = { ...region, y: 12, width: 130, height: 20, text: '青い花' };
+  assert.deepEqual(deduplicateOcrLines([region, heading, ...columns]), [...columns, heading]);
+});
+
 test('OCR glyph edges follow the printed gap in horizontal and vertical scans', () => {
   const { withOcrGlyphLayout } = loadTypescript('../app/utils/ocrGlyphLayout.ts');
   for (const vertical of [false, true]) {
@@ -133,5 +148,6 @@ test('OCR glyph edges follow the printed gap in horizontal and vertical scans', 
     assert.equal(edges.length, 3);
     assert.ok(edges[0] > 0 && edges[2] < 1);
     assert.ok(edges[1] >= 25 / 60 && edges[1] < 29 / 60);
+    assert.deepEqual(result.boxes[0].inkAcross, [4 / 16, 12 / 16]);
   }
 });

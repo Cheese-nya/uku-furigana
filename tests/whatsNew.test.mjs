@@ -17,9 +17,13 @@ function installStorage(value) {
 test('release notes are newest first and complete in both locales', () => {
   assert.ok(RELEASE_NOTES.length > 0);
   const versions = RELEASE_NOTES.map(note => note.version);
-  assert.deepEqual(versions, [...versions].sort((a, b) => b.localeCompare(a, 'en', { numeric: true })));
+  assert.deepEqual(versions, [...versions].sort((a, b) => {
+    const [baseA, rcA = 'Infinity'] = a.split('-rc.');
+    const [baseB, rcB = 'Infinity'] = b.split('-rc.');
+    return baseB.localeCompare(baseA, 'en', { numeric: true }) || Number(rcB) - Number(rcA);
+  }));
   for (const note of RELEASE_NOTES) {
-    assert.match(note.version, /^\d+\.\d+\.\d+$/);
+    assert.match(note.version, /^\d+\.\d+\.\d+(?:-rc\.\d+)?$/);
     assert.match(note.date, /^\d{4}-\d{2}-\d{2}$/);
     for (const locale of ['zh-CN', 'en']) {
       assert.ok(Array.isArray(note.items[locale]) && note.items[locale].length > 0, `${note.version} ${locale} bullets`);

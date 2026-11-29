@@ -9,8 +9,12 @@ const {
   lineForPage,
   pageLineRange,
   isBookmarkOnPdfPage,
+  alignPdfTextToInk,
   groupPdfTextContent,
+  keepOcrOutsidePdfText,
   computePdfRubyOverlays,
+  layoutPdfRubyPage,
+  pdfTextForAnnotation,
 } = loadTypescript('../app/utils/pdfReaderUtils.ts');
 
 test('computePdfPageLayout handles fit-width, fit-page, zoom clamping, DPR cap, and maxCanvasDim', () => {
@@ -154,4 +158,112 @@ test('groupPdfTextContent groups horizontal and vertical spans and computePdfRub
   assert.equal(overlays[1].surface, '猫');
   assert.equal(overlays[1].ruby, 'ねこ');
   assert.ok(overlays[1].xPct > overlays[0].xPct);
+});
+
+test('PDF ruby removes extraction spaces and maps readings to the printed glyphs', () => {
+  const source = '物の話と 言 う';
+  assert.deepEqual(pdfTextForAnnotation(source), {
+    text: '物の話と言う',
+    sourceOffsets: [0, 1, 2, 3, 5, 7],
+  });
+  assert.deepEqual(pdfTextForAnnotation('𠮷 榮 / New York'), {
+    text: '𠮷榮 / New York',
+    sourceOffsets: [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+  });
+
+  const { groups } = groupPdfTextContent([{
+    str: source, width: 72, height: 10, transform: [10, 0, 0, 10, 10, 70],
+  }], undefined, 100, 100);
+  const line = {
+    tokens: [
+      { surface: '物', ruby: 'もの', hasKanji: true },
+      { surface: 'の', hasKanji: false },
+      { surface: '話', ruby: 'はなし', hasKanji: true },
+      { surface: 'と', hasKanji: false },
+      { surface: '言', ruby: 'い', hasKanji: true },
+      { surface: 'う', hasKanji: false },
+    ],
+  };
+  const centers = () => computePdfRubyOverlays(groups[0], line).map(reading => reading.xPct + reading.widthPct / 2);
+  alignPdfTextToInk(groups);
+  assert.deepEqual(centers(), [16, 40, 64]);
+
+  const data = new Uint8ClampedArray(100 * 100 * 4).fill(255);
+  for (let glyph = 0; glyph < 6; glyph++) {
+    for (let y = 24; y < 30; y++) {
+      for (let x = 17 + glyph * 10; x < 23 + glyph * 10; x++) {
+        data.fill(0, (y * 100 + x) * 4, (y * 100 + x) * 4 + 3);
+      }
+    }
+  }
+  alignPdfTextToInk(groups, { data, width: 100, height: 100 });
+  centers().forEach((center, index) => {
+    assert.ok(Math.abs(center - (20 + index * 20)) < 2, `glyph ${index} at ${center}`);
+  });
+  assert.equal(groups[0].text, source);
+});
+
+test('PDF ruby fits between dense rows and stays on the same side of the column gutter', () => {
+  const row = (x, baseline) => ({
+    str: '海軍料理', width: 48, height: 12, hasEOL: true,
+    transform: [12, 0, 0, 12, x, baseline],
+  });
+  const { groups } = groupPdfTextContent([row(30, 350), row(30, 336), row(160, 336)], undefined, 240, 400);
+  const line = {
+    tokens: [
+      { surface: '海軍', ruby: 'かいぐん', hasKanji: true },
+      { surface: '料理', ruby: 'りょうり', hasKanji: true },
+    ],
+  };
+  const [first, second, dense, nextDense, otherColumn] = layoutPdfRubyPage(groups, [line, line, line]);
+  assert.ok(dense.crossRoomPct > 0);
+  assert.ok(dense.crossRoomPct < first.crossRoomPct);
+  assert.ok(dense.crossRoomPct < otherColumn.crossRoomPct);
+  assert.ok(dense.inlineCenterPct + dense.inlineRoomPct / 2 <=
+    nextDense.inlineCenterPct - nextDense.inlineRoomPct / 2);
+  assert.ok(first.inlineCenterPct + first.inlineRoomPct / 2 <=
+    second.inlineCenterPct - second.inlineRoomPct / 2);
+  assert.ok(nextDense.inlineCenterPct + nextDense.inlineRoomPct / 2 <
+    otherColumn.inlineCenterPct - otherColumn.inlineRoomPct / 2);
+});
+
+test('positioned Japanese glyphs form a vertical column even when PDF.js marks each glyph EOL', () => {
+  const glyphs = Array.from('吾輩は猫である', (str, index) => ({
+    str, width: 16, height: 16, hasEOL: true,
+    transform: [16, 0, 0, 16, 150, 320 - index * 16],
+  }));
+  const { groups } = groupPdfTextContent(glyphs, undefined, 240, 400);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].vertical, true);
+  assert.equal(groups[0].text, '吾輩は猫である');
+});
+
+test('PDF OCR keeps image text while removing parts already covered by selectable text', () => {
+  const page = { pageWidth: 100, pageHeight: 100 };
+  const line = {
+    x: 10, y: 50, width: 50, height: 4, vertical: false,
+    text: '山川 宮城', role: 'main', confidence: 0.99, glyphEdges: [0, 0.2, 0.4, 0.6, 0.8, 1],
+  };
+  const selectable = { xPct: 10, yPct: 50, widthPct: 20, heightPct: 4, text: '山川' };
+  const group = { vertical: false, spans: [selectable] };
+  const nearby = { ...group, spans: [{ ...selectable, yPct: 56, widthPct: 50 }] };
+  assert.deepEqual(keepOcrOutsidePdfText(line, page, [nearby]), [line]);
+  assert.deepEqual(keepOcrOutsidePdfText(line, page, [{
+    ...group, spans: [{ ...selectable, widthPct: 47 }],
+  }]), []);
+
+  const [imageText] = keepOcrOutsidePdfText(line, page, [group, nearby]);
+  assert.equal(imageText.text, '宮城');
+  assert.equal(imageText.x, 40);
+  assert.equal(imageText.width, 20);
+  assert.deepEqual(imageText.glyphEdges.map(edge => Math.round(edge * 100)), [0, 50, 100]);
+
+  const [verticalImageText] = keepOcrOutsidePdfText(
+    { ...line, x: line.y, y: line.x, width: line.height, height: line.width, vertical: true },
+    page,
+    [{ vertical: true, spans: [{ ...selectable, xPct: 50, yPct: 10, widthPct: 4, heightPct: 20 }] }],
+  );
+  assert.equal(verticalImageText.text, '宮城');
+  assert.equal(verticalImageText.y, 40);
+  assert.equal(verticalImageText.height, 20);
 });

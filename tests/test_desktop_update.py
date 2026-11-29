@@ -440,6 +440,7 @@ class UpdateApiTest(unittest.TestCase):
     def test_initial_state_is_idle(self):
         self.assertEqual(self.api.update_state(), {'phase': 'idle', 'progress': 0.0})
 
+    @unittest.mock.patch.object(sys, 'platform', 'win32')
     def test_download_rejects_invalid_arguments_without_raising(self):
         result = self.api.update_download(make_args(sha256='nope'))
         self.assertFalse(result['success'])
@@ -450,13 +451,20 @@ class UpdateApiTest(unittest.TestCase):
     def test_cancel_always_succeeds(self):
         self.assertEqual(self.api.update_cancel(), {'success': True})
 
+    @unittest.mock.patch.object(sys, 'platform', 'win32')
     def test_apply_refuses_in_development_mode(self):
         result = self.api.update_apply()
         self.assertEqual(result, {'success': False, 'error': 'not-frozen'})
         self.assertFalse((Path(self._tmp.name) / 'updates' / 'apply_update.bat').exists())
 
+    @unittest.mock.patch.object(sys, 'platform', 'linux')
+    def test_linux_uses_package_manager_updates(self):
+        self.assertEqual(self.api.update_download(make_args()), {'success': False, 'error': 'unsupported-platform'})
+        self.assertEqual(self.api.update_apply(), {'success': False, 'error': 'unsupported-platform'})
+
 
 class FrozenApplyTest(unittest.TestCase):
+    @unittest.mock.patch.object(sys, 'platform', 'win32')
     def test_writes_a_quoted_helper_and_launches_it_detached(self):
         fetch = FakeFetch({make_args()['url']: PACKAGE})
         with tempfile.TemporaryDirectory() as directory:
@@ -492,6 +500,7 @@ class FrozenApplyTest(unittest.TestCase):
             self.assertIn('"' + str(Path(sys.executable)) + '.old"', text)
             self.assertIn('"' + str(package) + '"', text)
 
+    @unittest.mock.patch.object(sys, 'platform', 'win32')
     def test_apply_without_a_ready_package_reports_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
             api = launcher.Api(directory)

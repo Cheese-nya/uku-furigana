@@ -975,42 +975,33 @@ html[data-glass-busy] .glass { -webkit-backdrop-filter: blur(12px) saturate(180%
   overflow: hidden;
 }
 
-.uku-pdf-ruby-pill {
+.uku-pdf-reading {
   position: absolute;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
+  display: block;
   white-space: nowrap;
-  font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
-  font-weight: 600;
+  font-family: system-ui, "Noto Sans JP", sans-serif;
+  font-weight: 500;
   line-height: 1;
-  color: var(--ruby);
-  background: rgba(255, 255, 255, 0.86);
-  border-radius: 3px;
-  padding: 0 2px;
-  text-shadow: none;
+  color: #322f2b;
+  background: transparent;
+  transform: translateX(-50%);
 }
 
-[data-reader-theme="sepia"] .uku-pdf-ruby-pill {
-  background: rgba(244, 236, 216, 0.88);
+.uku-pdf-reading[data-vertical="true"] {
+  writing-mode: vertical-rl;
+  transform: translateY(-50%);
 }
 
-[data-reader-theme="night"] .uku-pdf-ruby-pill,
-.dark section:not([data-reader-theme]) .uku-pdf-ruby-pill {
-  background: rgba(24, 26, 31, 0.88);
-  color: #93c5fd;
+[data-reader-theme="night"] .uku-pdf-reading,
+.dark section:not([data-reader-theme]) .uku-pdf-reading {
+  color: #e2ded7;
 }
 
-.uku-pdf-ruby-pill ruby {
-  ruby-align: center;
-}
-
-.uku-pdf-ruby-pill rt {
+.uku-pdf-reading rt {
+  display: block;
+  font: inherit;
   color: inherit;
-  font-size: inherit;
-  font-weight: inherit;
-  line-height: 1;
+  background: transparent;
 }
 
 .uku-epub-frame-wrap {
@@ -1063,19 +1054,23 @@ html[data-glass-busy] .glass { -webkit-backdrop-filter: blur(12px) saturate(180%
 .uku-ocr-token rt {
   position: absolute;
   display: block;
-  inset-block-end: calc(100% + clamp(1px, 0.08em, 3px));
   inset-inline-start: 50%;
   inline-size: max-content;
   color: #303036;
   background: transparent;
   font-family: -apple-system, BlinkMacSystemFont, "Noto Sans JP", sans-serif;
-  font-size: clamp(6px, min(0.48em, var(--ocr-reading-room)), 12px);
   font-weight: 500;
   line-height: 1;
   text-shadow: 0 0 1px rgb(255 255 255 / 80%);
   transform: translateX(-50%);
   pointer-events: none;
   user-select: none;
+}
+
+[data-reader-theme="night"] .uku-pdf-page .uku-ocr-token rt,
+.dark section:not([data-reader-theme]) .uku-pdf-page .uku-ocr-token rt {
+  color: #e2ded7;
+  text-shadow: none;
 }
 
 .uku-ocr-box-vertical .uku-ocr-token rt {

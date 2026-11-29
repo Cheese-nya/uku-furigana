@@ -25,6 +25,8 @@ gh release download "$TAG" --repo "$REPO" --dir "$work" \
   --pattern "Uku-Furigana-$TAG-macos-arm64.dmg" \
   --pattern "Uku-Furigana-$TAG-macos-x86_64.dmg" \
   --pattern "Uku-Furigana-$TAG.apk" \
+  --pattern "Uku-Furigana-$TAG-linux.tar.gz" \
+  --pattern 'uku-furigana-*.pkg.tar.zst' \
   --pattern "Uku-Furigana-web-$TAG.zip" --pattern SHA256SUMS.txt
 
 echo "verify locally"

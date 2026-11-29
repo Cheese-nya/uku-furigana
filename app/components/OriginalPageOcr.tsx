@@ -8,9 +8,9 @@ import { logEvent } from '../utils/appLog';
 import { loadBookOcrPage, saveBookOcrPage } from '../utils/ocrCacheStore';
 import { deduplicateOcrLines, detectPageWritingMode, filterRubyBoxes, orderReadingBoxes } from '../utils/ocrLayout';
 import { attachOcrGlyphLayout, recognizeCanvas } from '../utils/ocrService';
-import { approximateOcrGlyphEdges, OCR_GLYPH_LAYOUT_VERSION } from '../utils/ocrGlyphLayout';
+import { getOcrGlyphEdges, OCR_GLYPH_LAYOUT_VERSION } from '../utils/ocrGlyphLayout';
 import { loadOcrSettings } from '../utils/ocrSettings';
-import type { OcrPageResult } from '../utils/ocrTypes';
+import type { OcrPageResult, OcrRawBox } from '../utils/ocrTypes';
 import type { ReaderTools } from '../utils/readingTools';
 import { needsTranslation } from '../utils/translation';
 
@@ -19,6 +19,8 @@ export interface OriginalOcrSource {
   rasterize: (signal: AbortSignal) => Promise<HTMLCanvasElement>;
   image?: { element: Element; iframe: HTMLIFrameElement };
 }
+
+type OcrLineFilter = (line: OcrRawBox, page: OcrPageResult) => OcrRawBox[];
 
 interface OriginalPageOcrProps {
   bookId: string;
@@ -31,6 +33,7 @@ interface OriginalPageOcrProps {
   annotationRevision: string;
   annotateText?: (text: string, signal?: AbortSignal) => Promise<ScriptLine[]>;
   searchQuery?: string;
+  filterOcrLine?: OcrLineFilter;
   bilingual: boolean;
   tools: ReaderTools | null;
   onLookup: (text: string, offset: number, anchor: HTMLElement) => void;
@@ -45,14 +48,70 @@ function pageBoxes(result: OcrPageResult, filterRuby: boolean) {
   return orderReadingBoxes(deduplicateOcrLines(filterRubyBoxes(valid, vertical, filterRuby)), vertical);
 }
 
-function OcrTextLayer({ result, image, filterRuby, showRuby, rubyType, annotationRevision, annotateText, searchQuery, onLookup }:
-  Pick<OriginalPageOcrProps, 'showRuby' | 'rubyType' | 'annotationRevision' | 'annotateText' | 'searchQuery' | 'onLookup'> & {
+function ocrInkRect(box: OcrRawBox) {
+  const [start, end] = Array.isArray(box.inkAcross) ? box.inkAcross : [0, 1];
+  const measured = Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start < end && end <= 1;
+  const low = measured ? start : 0;
+  const high = measured ? end : 1;
+  return {
+    left: box.x + (box.vertical ? low * box.width : 0),
+    right: box.x + (box.vertical ? high * box.width : box.width),
+    top: box.y + (box.vertical ? 0 : low * box.height),
+    bottom: box.y + (box.vertical ? box.height : high * box.height),
+  };
+}
+
+function ocrReadingPosition(
+  box: OcrRawBox, ink: ReturnType<typeof ocrInkRect>, inkRects: ReturnType<typeof ocrInkRect>[],
+  scaleX: number, scaleY: number, pageWidth: number, center: number, inlineRoom: number,
+  readingLength: number, baseFont: number,
+): CSSProperties | undefined {
+  const { vertical } = box;
+  const inlineStart = vertical ? box.y : box.x;
+  const inlineSize = vertical ? box.height : box.width;
+  const inlineScale = vertical ? scaleY : scaleX;
+  const crossScale = vertical ? scaleX : scaleY;
+  if (inlineScale <= 0 || crossScale <= 0) return;
+
+  const gap = 0.8;
+  const rawAnchor = vertical ? box.x + box.width : -box.y;
+  const inkAnchor = vertical ? ink.right : -ink.top;
+  const crossCenter = vertical ? (ink.left + ink.right) / 2 : -(ink.top + ink.bottom) / 2;
+  const minimum = 5.5;
+  const desired = Math.min(12, Math.max(minimum, 0.48 * baseFont), inlineRoom * inlineSize * inlineScale / readingLength);
+  const middle = inlineStart + inlineSize * center;
+  const halfReading = desired * readingLength / (2 * inlineScale);
+  let limit = vertical ? pageWidth : 0;
+  for (const adjacent of inkRects) {
+    if (adjacent === ink) continue;
+    const low = vertical ? adjacent.top : adjacent.left;
+    const high = vertical ? adjacent.bottom : adjacent.right;
+    const ahead = vertical ? (adjacent.left + adjacent.right) / 2 : -(adjacent.top + adjacent.bottom) / 2;
+    if (ahead <= crossCenter || low >= middle + halfReading || high <= middle - halfReading) continue;
+    limit = Math.min(limit, vertical ? adjacent.left : -adjacent.bottom);
+  }
+  // Retain the detected line edge when it leaves room; in tight rows use the measured ink edge.
+  const anchor = (limit - rawAnchor) * crossScale >= desired + gap * 2 ? rawAnchor : inkAnchor;
+  const fontSize = Math.min(desired, (limit - anchor) * crossScale - gap * 2);
+  if (fontSize < minimum) return;
+  return {
+    fontSize,
+    insetBlockEnd: `calc(100% + ${(anchor - rawAnchor) * crossScale + gap}px)`,
+  };
+}
+
+function OcrTextLayer({ result, image, filterRuby, filterOcrLine, showRuby, rubyType, annotationRevision, annotateText, searchQuery, onLookup }:
+  Pick<OriginalPageOcrProps, 'showRuby' | 'rubyType' | 'annotationRevision' | 'annotateText' | 'searchQuery' | 'filterOcrLine' | 'onLookup'> & {
     result: OcrPageResult;
     image?: OriginalOcrSource['image'];
     filterRuby: boolean;
   }) {
   const layerRef = useRef<HTMLDivElement>(null);
-  const boxes = useMemo(() => pageBoxes(result, filterRuby), [result, filterRuby]);
+  const detectedBoxes = useMemo(() => pageBoxes(result, filterRuby), [result, filterRuby]);
+  const boxes = useMemo(() => filterOcrLine ? detectedBoxes.flatMap(box => filterOcrLine(box, result)) : detectedBoxes,
+    [detectedBoxes, filterOcrLine, result]);
+  const inkRects = useMemo(() => detectedBoxes.map(ocrInkRect), [detectedBoxes]);
+  const [layerSize, setLayerSize] = useState({ width: 0, height: 0 });
   const [annotation, setAnnotation] = useState<{ boxes: typeof boxes; key: string; lines: ScriptLine[] } | null>(null);
   const annotationKey = `${rubyType}:${annotationRevision}`;
 
@@ -69,10 +128,12 @@ function OcrTextLayer({ result, image, filterRuby, showRuby, rubyType, annotatio
   useEffect(() => {
     const layer = layerRef.current;
     if (!layer) return;
+    const updateSize = (width: number, height: number) => {
+      setLayerSize(previous => previous.width === width && previous.height === height ? previous : { width, height });
+    };
     if (!image) {
       const resize = new ResizeObserver(([entry]) => {
-        layer.style.setProperty('--ocr-width', `${entry.contentRect.width}px`);
-        layer.style.setProperty('--ocr-height', `${entry.contentRect.height}px`);
+        updateSize(entry.contentRect.width, entry.contentRect.height);
       });
       resize.observe(layer);
       return () => resize.disconnect();
@@ -106,8 +167,7 @@ function OcrTextLayer({ result, image, filterRuby, showRuby, rubyType, annotatio
           height = fittedHeight;
         }
       }
-      layer.style.setProperty('--ocr-width', `${width * scaleX}px`);
-      layer.style.setProperty('--ocr-height', `${height * scaleY}px`);
+      updateSize(width * scaleX, height * scaleY);
       Object.assign(layer.style, {
         inset: 'auto', left: `${left * scaleX}px`, top: `${top * scaleY}px`,
         width: `${width * scaleX}px`, height: `${height * scaleY}px`,
@@ -141,6 +201,8 @@ function OcrTextLayer({ result, image, filterRuby, showRuby, rubyType, annotatio
 
   const query = searchQuery?.trim().toLowerCase();
   const lines = annotation?.boxes === boxes && annotation.key === annotationKey ? annotation.lines : null;
+  const scaleX = layerSize.width / result.pageWidth;
+  const scaleY = layerSize.height / result.pageHeight;
   return (
     <div ref={layerRef} className="uku-ocr-text-layer" data-testid="original-ocr-overlay">
       {boxes.map((box, index) => {
@@ -149,10 +211,8 @@ function OcrTextLayer({ result, image, filterRuby, showRuby, rubyType, annotatio
         const matchingTokens = tokens.map(token => token.surface).join('') === text ? tokens : [{ surface: text }];
         const glyphs = Array.from(text);
         const glyphCount = glyphs.length;
-        const storedEdges = box.glyphEdges;
-        const edges = Array.isArray(storedEdges) && storedEdges.length === glyphCount + 1 &&
-          storedEdges.every((edge, i) => Number.isFinite(edge) && edge >= 0 && edge <= 1 && (i === 0 || edge > storedEdges[i - 1]))
-          ? storedEdges : approximateOcrGlyphEdges(text, box.vertical);
+        const edges = getOcrGlyphEdges(box, text, glyphCount);
+        const ink = ocrInkRect(box);
         let glyphIndex = 0;
         const positioned = matchingTokens.filter(token => token.surface).map(token => {
           const size = Array.from(token.surface).length;
@@ -166,8 +226,10 @@ function OcrTextLayer({ result, image, filterRuby, showRuby, rubyType, annotatio
           const previous = annotated[i - 1];
           const next = annotated[i + 1];
           const gap = Math.min(previous ? item.center - previous.center : Infinity, next ? next.center - item.center : Infinity);
-          return [item, Math.min(item.end - item.start + 0.15, gap * 0.92)];
+          return [item, Math.min((item.end - item.start) * 1.6, gap * 0.92, 2 * item.center, 2 * (1 - item.center))];
         }));
+        const baseFont = box.vertical ? box.width * scaleX * 0.9
+          : Math.min(box.height * scaleY * 0.9, box.width * scaleX / Math.max(1, glyphCount));
         return (
           <div key={index} data-testid="original-ocr-box" data-vertical={box.vertical || undefined}
             className={`uku-ocr-box${box.vertical ? ' uku-ocr-box-vertical' : ''}${query && text.toLowerCase().includes(query) ? ' uku-ocr-search-hit' : ''}`}
@@ -189,24 +251,20 @@ function OcrTextLayer({ result, image, filterRuby, showRuby, rubyType, annotatio
               left: `${box.x / result.pageWidth * 100}%`, top: `${box.y / result.pageHeight * 100}%`,
               width: `${box.width / result.pageWidth * 100}%`, height: `${box.height / result.pageHeight * 100}%`,
               writingMode: box.vertical ? 'vertical-rl' : 'horizontal-tb',
-              fontSize: box.vertical
-                ? `calc(var(--ocr-width, 500px) * ${box.width / result.pageWidth * 0.9})`
-                : `min(calc(var(--ocr-height, 500px) * ${box.height / result.pageHeight * 0.9}), calc(var(--ocr-width, 500px) * ${box.width / result.pageWidth / Math.max(1, Array.from(text).length)}))`,
+              fontSize: baseFont,
             }}>
             {positioned.map((item, tokenIndex) => {
               const { token, start, end } = item;
-              const axis = box.vertical ? 'height' : 'width';
-              const inlineRatio = box.vertical ? box.height / result.pageHeight : box.width / result.pageWidth;
-              const rubyWidth = (rubyRooms.get(item) ?? 0) * inlineRatio;
-              const readingSize = token.ruby ? Array.from(token.ruby).length : 1;
-              const style = {
-                insetInlineStart: `${start * 100}%`,
-                inlineSize: `${(end - start) * 100}%`,
-                '--ocr-reading-room': `calc(var(--ocr-${axis}, 500px) * ${rubyWidth / readingSize})`,
-              } as CSSProperties;
+              const readingPosition = showRuby && token.ruby ? ocrReadingPosition(
+                box, ink, inkRects, scaleX, scaleY, result.pageWidth,
+                item.center, rubyRooms.get(item) ?? 0, Array.from(token.ruby).length, baseFont,
+              ) : undefined;
               return (
-                <span key={tokenIndex} className="uku-ocr-token" style={style}>
-                  {showRuby && token.ruby ? <ruby>{token.surface}<rt>{token.ruby}</rt></ruby> : token.surface}
+                <span key={tokenIndex} className="uku-ocr-token" style={{
+                  insetInlineStart: `${start * 100}%`,
+                  inlineSize: `${(end - start) * 100}%`,
+                }}>
+                  {readingPosition ? <ruby>{token.surface}<rt style={readingPosition}>{token.ruby}</rt></ruby> : token.surface}
                 </span>
               );
             })}
@@ -218,7 +276,7 @@ function OcrTextLayer({ result, image, filterRuby, showRuby, rubyType, annotatio
 }
 
 export function OriginalPageOcr({ bookId, sources, active, automatic, controls, showRuby, rubyType,
-  annotationRevision, annotateText, searchQuery, bilingual, tools, onLookup, t }: OriginalPageOcrProps) {
+  annotationRevision, annotateText, searchQuery, filterOcrLine, bilingual, tools, onLookup, t }: OriginalPageOcrProps) {
   const [settings] = useState(loadOcrSettings);
   const [pages, setPages] = useState<Record<string, OcrPageResult>>({});
   const [status, setStatus] = useState<'running' | 'failed' | 'empty' | null>(null);
@@ -286,9 +344,13 @@ export function OriginalPageOcr({ bookId, sources, active, automatic, controls, 
     };
   }, [active, sources, recognize]);
 
-  const texts = useMemo(() => sources.flatMap(({ pageKey }) => pages[pageKey]
-    ? pageBoxes(pages[pageKey], settings.filterRuby).map(box => box.text.trim()).filter(needsTranslation)
-    : []), [sources, pages, settings.filterRuby]);
+  const texts = useMemo(() => sources.flatMap(({ pageKey }) => {
+    const result = pages[pageKey];
+    if (!result) return [];
+    const boxes = pageBoxes(result, settings.filterRuby);
+    return (filterOcrLine ? boxes.flatMap(box => filterOcrLine(box, result)) : boxes)
+      .map(box => box.text.trim()).filter(needsTranslation);
+  }), [sources, pages, settings.filterRuby, filterOcrLine]);
   useEffect(() => {
     if (!active || !bilingual || !tools || !texts.length) return;
     const controller = new AbortController();
@@ -329,8 +391,8 @@ export function OriginalPageOcr({ bookId, sources, active, automatic, controls, 
     {sources.map(source => pages[source.pageKey] && <OcrTextLayer key={source.pageKey}
       result={pages[source.pageKey]} image={source.image} filterRuby={settings.filterRuby}
       showRuby={showRuby} rubyType={rubyType} annotationRevision={annotationRevision} annotateText={annotateText}
-      searchQuery={searchQuery} onLookup={onLookup} />)}
-    {active && bilingual && translations && translations.size > 0 && <div
+      searchQuery={searchQuery} filterOcrLine={filterOcrLine} onLookup={onLookup} />)}
+    {active && bilingual && texts.length > 0 && translations && translations.size > 0 && <div
       className="glass glass-solid pointer-events-auto absolute inset-x-2 bottom-2 z-[5] max-h-28 overflow-auto rounded-xl px-3 py-2 text-xs text-[var(--label)]">
       {[...new Set(texts)].map(text => translations.get(text) && <p key={text}>{translations.get(text)}</p>)}
     </div>}

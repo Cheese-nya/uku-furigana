@@ -528,8 +528,10 @@ class TestTier2Boundaries(BaseE2ETestCase):
         sess.confirm_import_preview()
         sess.open_book_in_reader("縦書き原書PDF")
         page.locator("section canvas").first.wait_for(state="visible", timeout=15_000)
-        page.locator("section ruby rt").first.wait_for(state="visible", timeout=20_000)
-        self.assertGreater(page.locator("section ruby rt").count(), 0)
+        readings = page.locator('section .uku-pdf-reading[data-vertical="true"] rt')
+        readings.first.wait_for(state="visible", timeout=20_000)
+        self.assertGreater(readings.count(), 0)
+        self.assertEqual(readings.first.evaluate("el => getComputedStyle(el).writingMode"), "vertical-rl")
         self.assertEqual(page.locator('[data-testid="reader-script-canvas"]').count(), 0)
         non_white = page.evaluate(
             """() => {

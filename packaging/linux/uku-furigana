@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+bundle=$(dirname "$(readlink -f -- "$0")")
+export UKU_APP_VERSION="$(cat "$bundle/app/VERSION")"
+exec "${UKU_PYTHON:-python3}" -B "$bundle/app/desktop_runner.py" "$@"

@@ -1,4 +1,6 @@
 import type { ScriptLine } from './furigana';
+import { approximateOcrGlyphEdges, getOcrGlyphEdges, measureGlyphLayout } from './ocrGlyphLayout';
+import type { OcrPageResult, OcrRawBox } from './ocrTypes';
 
 export type PdfZoomMode = 'fit-width' | 'fit-page' | number;
 
@@ -223,6 +225,8 @@ export interface PdfTextSpanMeta {
   groupIndex: number;
   startOffset: number;
   endOffset: number;
+  /** Inline glyph boundaries for the original UTF-16 offsets of this text item. */
+  inlineGlyphEdges?: number[];
 }
 
 export interface PdfTextGroup {
@@ -232,8 +236,115 @@ export interface PdfTextGroup {
   spans: PdfTextSpanMeta[];
 }
 
+export function keepOcrOutsidePdfText(
+  box: OcrRawBox,
+  { pageWidth, pageHeight }: Pick<OcrPageResult, 'pageWidth' | 'pageHeight'>,
+  groups: readonly PdfTextGroup[],
+): OcrRawBox[] {
+  const { vertical } = box;
+  const inlineScale = 100 / (vertical ? pageHeight : pageWidth);
+  const crossScale = 100 / (vertical ? pageWidth : pageHeight);
+  const inlinePixelStart = vertical ? box.y : box.x;
+  const inlinePixelSize = vertical ? box.height : box.width;
+  const inlineStart = inlinePixelStart * inlineScale;
+  const inlineSize = inlinePixelSize * inlineScale;
+  const crossStart = (vertical ? box.x : box.y) * crossScale;
+  const crossSize = (vertical ? box.width : box.height) * crossScale;
+  const intervals: Array<{ start: number; end: number }> = [];
+  for (const group of groups) {
+    if (group.vertical !== vertical) continue;
+    for (const span of group.spans) {
+      if (!span.text.trim()) continue;
+      const spanCross = vertical ? span.xPct : span.yPct;
+      const spanThickness = vertical ? span.widthPct : span.heightPct;
+      const overlap = Math.min(crossStart + crossSize, spanCross + spanThickness) - Math.max(crossStart, spanCross);
+      if (overlap < Math.min(crossSize, spanThickness) * 0.55) continue;
+      const spanInline = vertical ? span.yPct : span.xPct;
+      const start = Math.max(inlineStart, spanInline);
+      const end = Math.min(inlineStart + inlineSize, spanInline + (vertical ? span.heightPct : span.widthPct));
+      if (end > start) intervals.push({ start: (start - inlineStart) / inlineSize, end: (end - inlineStart) / inlineSize });
+    }
+  }
+  if (intervals.length === 0) return [box];
+
+  const text = box.text.trim();
+  const glyphs = Array.from(text);
+  const bridgedGap = 0.45 / Math.max(1, glyphs.length);
+  const coverage: typeof intervals = [];
+  for (const interval of intervals.sort((a, b) => a.start - b.start)) {
+    const previous = coverage.at(-1);
+    if (previous && interval.start <= previous.end + bridgedGap) previous.end = Math.max(previous.end, interval.end);
+    else coverage.push(interval);
+  }
+  // Nearly matching lines can drift at their edges. Keep longer gaps that may contain image text.
+  const totalCoverage = coverage.reduce((total, interval) => total + interval.end - interval.start, 0);
+  const largestGap = Math.max(1 - coverage[coverage.length - 1].end, ...coverage.map((interval, index) =>
+    interval.start - (coverage[index - 1]?.end ?? 0)));
+  if (totalCoverage >= 0.85 && largestGap * glyphs.length <= 2.75) return [];
+
+  const edges = getOcrGlyphEdges(box, text, glyphs.length);
+  const remaining: OcrRawBox[] = [];
+  let runStart = 0;
+  for (let index = 0; index <= glyphs.length; index++) {
+    const covered = index === glyphs.length || coverage.some(interval =>
+      Math.min(interval.end, edges[index + 1]) - Math.max(interval.start, edges[index]) >= (edges[index + 1] - edges[index]) / 2);
+    if (!covered) continue;
+    while (runStart < index && /\s/u.test(glyphs[runStart])) runStart++;
+    let runEnd = index;
+    while (runEnd > runStart && /\s/u.test(glyphs[runEnd - 1])) runEnd--;
+    if (runEnd > runStart) {
+      const start = edges[runStart];
+      const size = edges[runEnd] - start;
+      remaining.push({
+        ...box,
+        ...(vertical ? { y: inlinePixelStart + start * inlinePixelSize, height: size * inlinePixelSize }
+          : { x: inlinePixelStart + start * inlinePixelSize, width: size * inlinePixelSize }),
+        text: glyphs.slice(runStart, runEnd).join(''),
+        glyphEdges: edges.slice(runStart, runEnd + 1).map(edge => (edge - start) / size),
+      });
+    }
+    runStart = index + 1;
+  }
+  return remaining;
+}
+
 const ASCII_WORD_END_RE = /[A-Za-z0-9]$/;
 const ASCII_WORD_START_RE = /^[A-Za-z0-9]/;
+const JAPANESE_COLUMN_GLYPH_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}、。ー「」『』！？]$/u;
+
+// Some upright tategaki fonts are embedded as individually positioned horizontal
+// glyphs. PDF.js marks each of those glyphs as its own line.
+function positionedColumnGlyphs(items: PdfRawTextItem[]): Set<number> {
+  const glyphs = new Set<number>();
+  let run: number[] = [];
+  let previous: { x: number; y: number; size: number } | undefined;
+  const finishColumn = () => {
+    if (run.length >= 4) run.forEach(index => glyphs.add(index));
+    run = [];
+  };
+  items.forEach((item, index) => {
+    if (!item.str) return;
+    const transform = item.transform;
+    if (!transform || !JAPANESE_COLUMN_GLYPH_RE.test(item.str)) {
+      finishColumn();
+      previous = undefined;
+      return;
+    }
+    const size = Math.hypot(transform[2], transform[3]);
+    const x = transform[4];
+    const y = transform[5];
+    if (previous) {
+      const typicalSize = Math.max(previous.size, size);
+      const advance = previous.y - y;
+      if (Math.abs(previous.x - x) > typicalSize * 0.35 ||
+        advance < typicalSize * 0.55 || advance > typicalSize * 1.55) finishColumn();
+    }
+    run.push(index);
+    previous = { x, y, size };
+  });
+  finishColumn();
+  return glyphs;
+}
 
 export function groupPdfTextContent(
   items: PdfRawTextItem[],
@@ -249,6 +360,7 @@ export function groupPdfTextContent(
   const safeH = Math.max(1, pageHeightPt || 842);
   const groups: PdfTextGroup[] = [];
   const spanMetaByItemIndex = new Map<number, PdfTextSpanMeta>();
+  const columnGlyphs = positionedColumnGlyphs(items);
 
   let nonWhitespaceLength = 0;
 
@@ -278,7 +390,7 @@ export function groupPdfTextContent(
     const yBottomPt = tr[5];
     const styleVertical = Boolean(item.fontName && styles?.[item.fontName]?.vertical);
     const rotatedVertical = Math.abs(tr[1]) > Math.abs(tr[0]) * 1.5;
-    const isVertSpan = styleVertical || rotatedVertical;
+    const isVertSpan = styleVertical || rotatedVertical || columnGlyphs.has(i);
 
     const rawW = typeof item.width === 'number' && item.width > 0 ? item.width : 0;
     const widthPt = isVertSpan ? Math.max(fontHeightPt, rawW || fontHeightPt) : Math.max(fontHeightPt * 0.35, rawW);
@@ -293,7 +405,7 @@ export function groupPdfTextContent(
     let sameGroup = false;
     let insertSpace = false;
 
-    if (currentGroup && !prevHasEOL) {
+    if (currentGroup && (!prevHasEOL || (currentGroup.vertical && isVertSpan))) {
       const refFontH = Math.max(prevFontH, fontHeightPt);
       const isColStepDown =
         Math.abs(xPt - prevX) <= refFontH * 0.6 &&
@@ -378,21 +490,71 @@ export interface PdfRubyOverlayToken {
   vertical: boolean;
 }
 
+const PDF_JAPANESE_SPACE_RE = /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々〆〇])[ \t]+(?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々〆〇])/gu;
+
+export function pdfTextForAnnotation(source: string): { text: string; sourceOffsets: number[] } {
+  let text = '';
+  let cursor = 0;
+  const sourceOffsets: number[] = [];
+  for (const match of source.matchAll(PDF_JAPANESE_SPACE_RE)) {
+    const end = match.index + match[1].length;
+    text += source.slice(cursor, end);
+    for (let i = cursor; i < end; i++) sourceOffsets.push(i);
+    cursor = match.index + match[0].length;
+  }
+  text += source.slice(cursor);
+  for (let i = cursor; i < source.length; i++) sourceOffsets.push(i);
+  return { text: text.replace(/[\r\n]/g, ' '), sourceOffsets };
+}
+
+export function alignPdfTextToInk(groups: readonly PdfTextGroup[], pixels?: ImageData): void {
+  for (const group of groups) {
+    const { vertical } = group;
+    for (const span of group.spans) {
+      const normalized = pdfTextForAnnotation(span.text);
+      const text = normalized.text.trim();
+      if (!text) continue;
+      const trimmedStart = normalized.text.length - normalized.text.trimStart().length;
+      const measured = pixels && measureGlyphLayout(pixels, { pageWidth: 100, pageHeight: 100 }, {
+        text, vertical, x: span.xPct, y: span.yPct, width: span.widthPct, height: span.heightPct,
+      });
+      const edges = measured?.glyphEdges ?? approximateOcrGlyphEdges(text, vertical);
+      const boundaries: number[] = [];
+      let offset = trimmedStart;
+      let glyphIndex = 0;
+      for (const glyph of text) {
+        const originalOffset = normalized.sourceOffsets[offset];
+        const start = edges[glyphIndex];
+        const width = edges[glyphIndex + 1] - start;
+        while (boundaries.length < originalOffset) boundaries.push(start);
+        for (let i = 0; i < glyph.length; i++) boundaries.push(start + width * i / glyph.length);
+        glyphIndex++;
+        offset += glyph.length;
+      }
+      while (boundaries.length <= span.text.length) boundaries.push(edges[glyphIndex]);
+      span.inlineGlyphEdges = boundaries;
+    }
+  }
+}
+
 export function computePdfRubyOverlays(
   group: PdfTextGroup,
   line: ScriptLine | undefined,
 ): PdfRubyOverlayToken[] {
   if (!line || !line.tokens.length || !group.spans.length) return [];
+  const { text, sourceOffsets } = pdfTextForAnnotation(group.text);
+  const annotated = line.tokens.map(token => token.surface).join('');
+  if (annotated !== text && annotated !== text.trim()) return [];
   const overlays: PdfRubyOverlayToken[] = [];
-  let offset = 0;
+  let offset = annotated === text ? 0 : text.length - text.trimStart().length;
 
   for (const token of line.tokens) {
-    const start = offset;
     const len = token.surface.length;
-    const end = start + len;
-    offset = end;
+    const start = sourceOffsets[offset];
+    offset += len;
 
     if (!token.hasKanji || !token.ruby || len === 0) continue;
+    const end = sourceOffsets[offset - 1] + 1;
 
     let minX = Number.POSITIVE_INFINITY;
     let minY = Number.POSITIVE_INFINITY;
@@ -407,8 +569,10 @@ export function computePdfRubyOverlays(
       if (overlapEnd <= overlapStart) continue;
 
       const spanLen = Math.max(1, span.endOffset - span.startOffset);
-      const fracStart = (overlapStart - span.startOffset) / spanLen;
-      const fracEnd = (overlapEnd - span.startOffset) / spanLen;
+      const from = overlapStart - span.startOffset;
+      const to = overlapEnd - span.startOffset;
+      const fracStart = span.inlineGlyphEdges?.[from] ?? from / spanLen;
+      const fracEnd = span.inlineGlyphEdges?.[to] ?? to / spanLen;
 
       let sx = span.xPct;
       let sy = span.yPct;
@@ -446,4 +610,61 @@ export function computePdfRubyOverlays(
   }
 
   return overlays;
+}
+
+export interface PdfRubyPlacement extends PdfRubyOverlayToken {
+  inlineCenterPct: number;
+  inlineRoomPct: number;
+  crossAnchorPct: number;
+  crossRoomPct: number;
+}
+
+// Cross coordinates increase towards the reading: upwards in horizontal text
+// and rightwards in vertical text.
+function rubyAxes(box: Pick<PdfTextSpanMeta, 'xPct' | 'yPct' | 'widthPct' | 'heightPct'>, vertical: boolean) {
+  return vertical
+    ? { start: box.yPct, end: box.yPct + box.heightPct, near: box.xPct + box.widthPct, far: box.xPct }
+    : { start: box.xPct, end: box.xPct + box.widthPct, near: -box.yPct, far: -box.yPct - box.heightPct };
+}
+
+export function layoutPdfRubyPage(groups: PdfTextGroup[], lines: ScriptLine[]): PdfRubyPlacement[] {
+  const occupied = groups.flatMap(group => group.spans.filter(span => span.text.trim()));
+  const axes = {
+    horizontal: occupied.map(span => ({ groupIndex: span.groupIndex, ...rubyAxes(span, false) })),
+    vertical: occupied.map(span => ({ groupIndex: span.groupIndex, ...rubyAxes(span, true) })),
+  };
+  return groups.flatMap((group, groupIndex) => {
+    const vertical = group.vertical;
+    const bounds = group.spans.filter(span => span.text.trim()).map(span => rubyAxes(span, vertical));
+    if (!bounds.length) return [];
+    const lineStart = Math.min(...bounds.map(box => box.start));
+    const lineEnd = Math.max(...bounds.map(box => box.end));
+    const readings = computePdfRubyOverlays(group, lines[groupIndex]).map(overlay => {
+      const { start, end, near, far } = rubyAxes(overlay, vertical);
+      return { overlay, start, end, near, far, center: (start + end) / 2 };
+    }).sort((a, b) => a.center - b.center);
+
+    return readings.flatMap(({ overlay, start, end, near, far, center }, index) => {
+      const inlineRoomPct = Math.min(
+        (end - start) * 1.6,
+        2 * (center - lineStart),
+        2 * (lineEnd - center),
+        center - (readings[index - 1]?.center ?? -Infinity),
+        (readings[index + 1]?.center ?? Infinity) - center,
+      );
+      // A small inset accounts for the font's side bearings above and below its ink.
+      const crossAnchor = near - (near - far) * 0.07;
+      let limit = vertical ? 100 : 0;
+      const inlineStart = center - inlineRoomPct / 2;
+      const inlineEnd = center + inlineRoomPct / 2;
+      for (const neighbor of vertical ? axes.vertical : axes.horizontal) {
+        if (neighbor.groupIndex === group.groupIndex || neighbor.near <= near ||
+          neighbor.start >= inlineEnd || neighbor.end <= inlineStart) continue;
+        limit = Math.min(limit, neighbor.far + (neighbor.near - neighbor.far) * 0.07);
+      }
+      const crossRoomPct = limit - crossAnchor;
+      if (crossRoomPct <= 0 || inlineRoomPct <= 0) return [];
+      return [{ ...overlay, inlineCenterPct: center, inlineRoomPct, crossAnchorPct: vertical ? crossAnchor : -crossAnchor, crossRoomPct }];
+    });
+  });
 }

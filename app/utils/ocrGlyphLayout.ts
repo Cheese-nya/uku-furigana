@@ -1,6 +1,6 @@
 import type { OcrPageResult, OcrRawBox } from './ocrTypes';
 
-export const OCR_GLYPH_LAYOUT_VERSION = 1;
+export const OCR_GLYPH_LAYOUT_VERSION = 2;
 
 /** Approximate mixed Japanese/Latin advances when the scan has no useful inter-glyph gaps. */
 export function approximateOcrGlyphEdges(text: string, vertical: boolean): number[] {
@@ -13,9 +13,18 @@ export function approximateOcrGlyphEdges(text: string, vertical: boolean): numbe
   return width ? edges.map(edge => edge / width) : edges;
 }
 
-function measureGlyphEdges(
-  rgba: Uint8ClampedArray, width: number, height: number, page: OcrPageResult, box: OcrRawBox,
-): number[] | undefined {
+export function getOcrGlyphEdges(box: OcrRawBox, text: string, glyphCount: number): number[] {
+  const stored = box.glyphEdges;
+  return Array.isArray(stored) && stored.length === glyphCount + 1 &&
+    stored.every((edge, index) => Number.isFinite(edge) && edge >= 0 && edge <= 1 && (index === 0 || edge > stored[index - 1]))
+    ? stored : approximateOcrGlyphEdges(text, box.vertical);
+}
+
+export function measureGlyphLayout(
+  { data: rgba, width, height }: ImageData,
+  page: Pick<OcrPageResult, 'pageWidth' | 'pageHeight'>,
+  box: Pick<OcrRawBox, 'text' | 'x' | 'y' | 'width' | 'height' | 'vertical'>,
+): Pick<OcrRawBox, 'glyphEdges' | 'inkAcross'> | undefined {
   const text = box.text.trim();
   const expected = approximateOcrGlyphEdges(text, box.vertical);
   if (expected.length < 2 || expected.length > 201 ||
@@ -53,21 +62,31 @@ function measureGlyphEdges(
   let seen = 0;
   while (background < 255 && (seen += histogram[background]) < luminance.length / 2) background++;
   const projection = new Float32Array(bins);
+  const crossProjection = new Float32Array(samples);
   for (let i = 0; i < bins; i++) {
     let ink = 0;
     for (let j = 0; j < samples; j++) {
-      ink += Math.max(0, Math.abs(luminance[i * samples + j] - background) - 38);
+      const contrast = Math.max(0, Math.abs(luminance[i * samples + j] - background) - 38);
+      ink += contrast;
+      crossProjection[j] += contrast;
     }
     projection[i] = ink;
   }
   const peak = Math.max(...projection);
   if (peak < samples * 12) return;
+  const crossThreshold = Math.max(...crossProjection) * 0.14;
+  const crossFirst = crossProjection.findIndex(ink => ink > crossThreshold);
+  let crossLast = samples - 1;
+  while (crossLast > crossFirst && crossProjection[crossLast] <= crossThreshold) crossLast--;
+  const inkAcross: OcrRawBox['inkAcross'] = crossLast - crossFirst + 1 >= samples * 0.3
+    ? [crossFirst / samples, (crossLast + 1) / samples] : undefined;
+  const layout = inkAcross ? { inkAcross } : {};
   const threshold = peak * 0.12;
   const first = projection.findIndex(ink => ink > threshold);
   let last = bins - 1;
   while (last > first && projection[last] <= threshold) last--;
   const span = last + 1 - first;
-  if (span < bins * 0.5 || span < expected.length * 2) return;
+  if (span < bins * 0.5 || span < expected.length * 2) return layout;
 
   const edges = [Math.max(0, first - 1) / bins];
   for (let i = 1; i < expected.length - 1; i++) {
@@ -86,19 +105,18 @@ function measureGlyphEdges(
     edges.push(best / bins);
   }
   edges.push(Math.min(bins, last + 2) / bins);
-  return edges;
+  return { ...layout, glyphEdges: edges };
 }
 
 export function withOcrGlyphLayout(page: OcrPageResult, pixels: ImageData): OcrPageResult {
-  const { data, width, height } = pixels;
-  if (!(page.pageWidth > 0 && page.pageHeight > 0) || !data.length) return page;
+  if (!(page.pageWidth > 0 && page.pageHeight > 0) || !pixels.data.length) return page;
   return {
     ...page,
     glyphLayoutVersion: OCR_GLYPH_LAYOUT_VERSION,
     boxes: page.boxes.map(box => {
       if (!box || typeof box.text !== 'string') return box;
-      const glyphEdges = measureGlyphEdges(data, width, height, page, box);
-      return glyphEdges ? { ...box, glyphEdges } : box;
+      const layout = measureGlyphLayout(pixels, page, box);
+      return layout ? { ...box, ...layout } : box;
     }),
   };
 }

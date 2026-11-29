@@ -116,6 +116,19 @@ jobs:
           mkdir -p dist
           (cd out && zip -qr "../dist/Uku-Furigana-web-v${VERSION}.zip" .)
 
+      - name: Package Linux and Arch Linux
+        run: |
+          bash scripts/build-linux.sh
+          docker run --rm --volume "$PWD/packaging/linux:/packaging:ro" --volume "$PWD/dist:/dist" \
+            archlinux:base-devel bash -ceu '
+              work="$(mktemp -d)"
+              cp /packaging/PKGBUILD /dist/Uku-Furigana-v*-linux.tar.gz "$work/"
+              chown -R nobody:nobody "$work"
+              cd "$work"
+              runuser -u nobody -- env HOME="$work" makepkg --nodeps --noconfirm
+              install -o "$1" -g "$2" -m644 uku-furigana-*.pkg.tar.zst /dist/
+            ' -- "$(id -u)" "$(id -g)"
+
       - uses: actions/setup-java@v4
         if: env.HAVE_ANDROID_KEY == 'true'
         with:

@@ -64,6 +64,9 @@ test('compareVersions compares dotted numeric segments with optional v prefix an
   assert.equal(compareVersions('1.2.alpha', '1.2.0'), 0);
   assert.equal(compareVersions('2.0', '1.9.9'), 1);
   assert.equal(compareVersions('0.9.9', '1.0.0'), -1);
+  assert.equal(compareVersions('v1.9.0', '1.9.0-rc.3'), 1);
+  assert.equal(compareVersions('1.9.1-rc.1', '1.9.0'), 1);
+  assert.equal(compareVersions('1.9.0-rc.2', '1.9.0-rc.3'), -1);
 });
 
 test('selectAsset picks .apk for android, -windows.exe for desktop, and undefined otherwise', () => {
@@ -222,6 +225,9 @@ test('pickDriver chooses Android, Desktop, or Manual driver depending on distrib
 
   assert.equal(pickDriver({ window: androidWin, distribution: 'website' }).canAutoDownload, true);
   assert.equal(pickDriver({ window: desktopWin, distribution: 'website' }).canAutoDownload, true);
+  const linuxWin = { ...desktopWin, location: { search: '?desktop=1&update=manual' } };
+  assert.equal(pickDriver({ window: linuxWin, distribution: 'website' }).canAutoDownload, false);
+  assert.equal(desktopBridgeMissing({ location: linuxWin.location }, 'desktop'), false);
   assert.equal(pickDriver({ window: androidWin, distribution: 'play' }).canAutoDownload, false);
   assert.equal(pickDriver({ window: desktopWin, distribution: 'appstore' }).canAutoDownload, false);
   assert.equal(pickDriver({ window: {}, platform: 'ios', distribution: 'website' }).canAutoDownload, false);

@@ -1,0 +1,26 @@
+pkgname=uku-furigana
+_version=1.9.0-rc.3
+pkgver=${_version/-rc./rc}
+pkgrel=1
+pkgdesc='Japanese reader with furigana and offline OCR'
+arch=('any')
+url='https://github.com/Cheese-nya/uku-furigana'
+license=('LicenseRef-PolyForm-Noncommercial-1.0.0')
+depends=('python-pywebview' 'python-gobject' 'webkit2gtk-4.1' 'noto-fonts-cjk')
+options=('!debug' '!strip')
+_bundle="Uku-Furigana-v${_version}-linux"
+source=("${_bundle}.tar.gz")
+# This local archive is built from the same checkout and included in SHA256SUMS.txt.
+sha256sums=('SKIP')
+
+package() {
+  cd "$srcdir/$_bundle"
+  local app_dir="$pkgdir/usr/lib/$pkgname"
+  install -d "$app_dir" "$pkgdir/usr/bin"
+  install -m755 uku-furigana "$app_dir/uku-furigana"
+  cp -a app "$app_dir/"
+  ln -s "../lib/$pkgname/uku-furigana" "$pkgdir/usr/bin/uku-furigana"
+  install -Dm644 uku-furigana.desktop "$pkgdir/usr/share/applications/uku-furigana.desktop"
+  install -Dm644 uku-furigana.png "$pkgdir/usr/share/icons/hicolor/1024x1024/apps/uku-furigana.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

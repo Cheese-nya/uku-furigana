@@ -118,11 +118,42 @@ export function filterRubyBoxes(
   });
 }
 
-/** DEIM may return a whole line and a second, partially recognized box on the same baseline. */
+/** DEIM may return overlapping line detections or a whole region alongside its individual lines. */
 export function deduplicateOcrLines(boxes: readonly OcrRawBox[]): OcrRawBox[] {
   const score = (box: OcrRawBox) => box.confidence * Math.sqrt(box.vertical ? box.height : box.width);
+  const textLines = boxes.filter(box => {
+    const covered: Record<'horizontal' | 'vertical', Array<{ center: number; thickness: number }>> = {
+      horizontal: [],
+      vertical: [],
+    };
+    for (const line of boxes) {
+      if (line === box) continue;
+      // A wide region of vertical columns can itself be labeled horizontal.
+      const vertical = line.vertical;
+      const sameDirection = vertical === box.vertical;
+      const start = vertical ? box.x : box.y;
+      const thickness = boxThickness(box, vertical);
+      const lineThickness = boxThickness(line, vertical);
+      const span = boxSpan(line, vertical);
+      if (!sameDirection && span < lineThickness * 2) continue;
+      const lineStart = vertical ? line.x : line.y;
+      const center = lineStart + lineThickness / 2;
+      const crossOverlap = Math.min(start + thickness, lineStart + lineThickness) - Math.max(start, lineStart);
+      if (thickness < lineThickness * 2.5 || crossOverlap < lineThickness * 0.85) continue;
+      const inlineStart = vertical ? box.y : box.x;
+      const inlineEnd = inlineStart + boxSpan(box, vertical);
+      const lineInlineStart = vertical ? line.y : line.x;
+      const overlap = Math.min(inlineEnd, lineInlineStart + span) - Math.max(inlineStart, lineInlineStart);
+      const coveredLines = covered[vertical ? 'vertical' : 'horizontal'];
+      if (overlap < span * 0.7 || coveredLines.some(other =>
+        Math.abs(other.center - center) < Math.max(other.thickness, lineThickness) * 0.75)) continue;
+      coveredLines.push({ center, thickness: lineThickness });
+      if (coveredLines.length >= (sameDirection ? 2 : 3)) return false;
+    }
+    return true;
+  });
   const distinct: OcrRawBox[] = [];
-  for (const box of [...boxes].sort((a, b) => score(b) - score(a))) {
+  for (const box of textLines.sort((a, b) => score(b) - score(a))) {
     const duplicate = distinct.some(line => {
       if (line.vertical !== box.vertical) return false;
       const overlapX = Math.min(line.x + line.width, box.x + box.width) - Math.max(line.x, box.x);
@@ -297,7 +328,7 @@ export function reconstructOcrDocument(
     const vertical = detectPageWritingMode(normalized);
     pageDirections.push(vertical);
 
-    const filtered = filterRubyBoxes(normalized, vertical, filterRuby);
+    const filtered = deduplicateOcrLines(filterRubyBoxes(normalized, vertical, filterRuby));
     const ordered = orderReadingBoxes(filtered, vertical).filter(box => {
       if (!PAGE_NUMBER_RE.test(box.text)) return true;
       const inOuterMargin = box.y < page.pageHeight * 0.08 || (box.y + box.height) > page.pageHeight * 0.92;

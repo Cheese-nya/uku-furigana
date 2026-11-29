@@ -173,6 +173,7 @@ async function defaultLoadPdf(data: ArrayBuffer, password?: string): Promise<Pdf
     data: new Uint8Array(data),
     cMapUrl: `${base}cmaps/`,
     standardFontDataUrl: `${base}standard_fonts/`,
+    wasmUrl: `${base}wasm/`,
     cMapPacked: true,
     isEvalSupported: false,
   };
