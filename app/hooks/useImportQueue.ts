@@ -47,6 +47,7 @@ export interface ImportQueueSummary {
 
 export interface ImportCommitArgs {
   itemId: string;
+  file?: File;
   parsed: ParsedBookFile;
   fingerprint: string;
   edit: ImportEdit;
@@ -100,12 +101,8 @@ export function useImportQueue(options: ImportQueueOptions) {
   }, []);
 
   const patchItem = useCallback((id: string, patch: Partial<ImportQueueItem>) => {
-    setItems(previous => {
-      const next = previous.map(item => (item.id === id ? { ...item, ...patch } : item));
-      itemsRef.current = next;
-      return next;
-    });
-  }, []);
+    replaceItems(itemsRef.current.map(item => item.id === id ? { ...item, ...patch } : item));
+  }, [replaceItems]);
 
   const waitReview = useCallback((state: ImportReviewState) => new Promise<ImportReviewDecision>(resolve => {
     reviewRef.current = { state, resolve };
@@ -278,6 +275,7 @@ export function useImportQueue(options: ImportQueueOptions) {
         try {
           const book = await optionsRef.current.commit({
             itemId: item.id,
+            file: item.file,
             parsed,
             fingerprint,
             edit,
@@ -286,7 +284,7 @@ export function useImportQueue(options: ImportQueueOptions) {
             folderId,
           });
           patchItem(item.id, { status: 'done' });
-          optionsRef.current.onCommitted?.(book, item, single);
+          optionsRef.current.onCommitted?.(book, { ...item, status: 'done', parsed, fingerprint, preview }, single);
           committed = true;
         } catch (error) {
           if (controller.signal.aborted || isAbortError(error)) {

@@ -853,3 +853,238 @@ html[data-glass-busy] .glass { -webkit-backdrop-filter: blur(12px) saturate(180%
   background: rgba(250, 204, 21, 0.35);
   box-shadow: 0 0 0 1px rgba(202, 138, 4, 0.35);
 }
+
+/* =========================================================
+   Original-Style PDF & EPUB Readers (Chrome 92/99-safe)
+   ========================================================= */
+.uku-pdf-page {
+  position: relative;
+  margin: 0 auto 20px;
+  background: #ffffff;
+  border-radius: 6px;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  overflow: hidden;
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+}
+
+.uku-pdf-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+[data-reader-theme="sepia"] .uku-pdf-page {
+  background: #f4ecd8;
+}
+
+[data-reader-theme="sepia"] .uku-pdf-canvas {
+  mix-blend-mode: multiply;
+}
+
+[data-reader-theme="night"] .uku-pdf-page {
+  background: #181a1f;
+  box-shadow: 0 4px 22px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+[data-reader-theme="night"] .uku-pdf-canvas {
+  filter: invert(0.88) hue-rotate(180deg);
+}
+
+.dark [data-reader-theme]:not([data-reader-theme="paper"]):not([data-reader-theme="sepia"]) .uku-pdf-page,
+.dark section:not([data-reader-theme]) .uku-pdf-page {
+  background: #181a1f;
+  box-shadow: 0 4px 22px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.dark section:not([data-reader-theme]) .uku-pdf-canvas {
+  filter: invert(0.88) hue-rotate(180deg);
+}
+
+/* Neutralizes pdfjs-dist CSS round(down, ...) on Chrome 99 / HarmonyOS 4 */
+.uku-pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  width: 100% !important;
+  height: 100% !important;
+  overflow: hidden;
+  text-align: initial;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  transform-origin: 0 0;
+  z-index: 2;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.uku-pdf-text-layer span,
+.uku-pdf-text-layer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.uku-pdf-text-layer > :not(.markedContent),
+.uku-pdf-text-layer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.uku-pdf-text-layer .markedContent {
+  display: contents;
+}
+
+.uku-pdf-text-layer span::selection {
+  background: rgba(59, 130, 246, 0.28);
+  color: transparent;
+}
+
+.uku-pdf-text-layer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+}
+
+.uku-pdf-search-hit {
+  background: rgba(250, 204, 21, 0.38) !important;
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgba(202, 138, 4, 0.4);
+}
+
+.uku-pdf-ruby-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+  overflow: hidden;
+}
+
+.uku-pdf-ruby-pill {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  white-space: nowrap;
+  font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--ruby);
+  background: rgba(255, 255, 255, 0.86);
+  border-radius: 3px;
+  padding: 0 2px;
+  text-shadow: none;
+}
+
+[data-reader-theme="sepia"] .uku-pdf-ruby-pill {
+  background: rgba(244, 236, 216, 0.88);
+}
+
+[data-reader-theme="night"] .uku-pdf-ruby-pill,
+.dark section:not([data-reader-theme]) .uku-pdf-ruby-pill {
+  background: rgba(24, 26, 31, 0.88);
+  color: #93c5fd;
+}
+
+.uku-pdf-ruby-pill ruby {
+  ruby-align: center;
+}
+
+.uku-pdf-ruby-pill rt {
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: 1;
+}
+
+.uku-epub-frame-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.uku-epub-iframe {
+  border: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+}
+
+
+.uku-ocr-text-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.uku-ocr-box {
+  position: absolute;
+  color: transparent;
+  white-space: nowrap;
+  line-height: 1;
+  pointer-events: auto;
+  user-select: text;
+  cursor: text;
+}
+
+.uku-ocr-token {
+  position: absolute;
+  inset-block: 0;
+  text-shadow: none;
+}
+
+.uku-ocr-token ruby {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+.uku-ocr-token rt {
+  position: absolute;
+  display: block;
+  inset-block-end: calc(100% + clamp(1px, 0.08em, 3px));
+  inset-inline-start: 50%;
+  inline-size: max-content;
+  color: #303036;
+  background: transparent;
+  font-family: -apple-system, BlinkMacSystemFont, "Noto Sans JP", sans-serif;
+  font-size: clamp(6px, min(0.48em, var(--ocr-reading-room)), 12px);
+  font-weight: 500;
+  line-height: 1;
+  text-shadow: 0 0 1px rgb(255 255 255 / 80%);
+  transform: translateX(-50%);
+  pointer-events: none;
+  user-select: none;
+}
+
+.uku-ocr-box-vertical .uku-ocr-token rt {
+  transform: translateY(-50%);
+}
+
+.uku-ocr-token::selection,
+.uku-ocr-token *::selection,
+.uku-ocr-search-hit {
+  background: rgb(255 209 71 / 40%);
+  color: transparent;
+}

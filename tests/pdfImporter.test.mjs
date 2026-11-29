@@ -942,6 +942,11 @@ test('importPdf runs local OCR on scanned PDFs via recognizePage seam and honors
   assert.deepEqual(book.text.split('\n'), ['一頁目の縦書き本文です。', '二頁目の縦書き本文です。']);
   assert.deepEqual(book.pageStarts, [0, 1]);
   assert.equal(book.warnings.some(w => w.code === 'ocr-recognized' && w.count === 2), true);
+  assert.equal(book.ocrPages?.length, 2);
+  assert.deepEqual(book.ocrPages?.map(p => p.pageKey), ['pdf:page:1', 'pdf:page:2']);
+  assert.deepEqual(book.ocrPages?.map(p => p.pageResult.pageIndex), [0, 1]);
+  assert.equal(book.ocrPages?.[0].pageResult.boxes[0].text, '一頁目の縦書き本文です。');
+  assert.equal(book.ocrPages?.[1].pageResult.boxes[0].text, '二頁目の縦書き本文です。');
 });
 
 test('importPdf OCRs sparse scanned pages inside hybrid PDFs without duplicating scan images', async () => {
@@ -997,4 +1002,57 @@ test('importPdf OCRs sparse scanned pages inside hybrid PDFs without duplicating
   ]);
   assert.deepEqual(book.pageStarts, [0, 1, 2]);
   assert.equal(book.warnings.some(w => w.code === 'ocr-recognized' && w.count === 1), true);
+  assert.equal(book.ocrPages?.length, 1);
+  assert.equal(book.ocrPages?.[0].pageKey, 'pdf:page:2');
+  assert.equal(book.ocrPages?.[0].pageResult.pageIndex, 1);
+  assert.equal(book.ocrPages?.[0].pageResult.boxes[0].text, '二頁目は画像スキャンからローカル文字認識されました。');
+});
+
+test('importPdf omits ocrPages on text-only PDFs and preserves 1-based pageKey when an earlier scanned page fails OCR', async () => {
+  const textOnlyLoader = {
+    numPages: 1,
+    getPage: () => ({
+      getViewport: () => ({ width: 600, height: 800 }),
+      getTextContent: () => ({
+        items: [makeItem('　通常テキストのみのページです。十分な文字数を確保してOCRをスキップします。', { y: 740 })],
+      }),
+    }),
+    getMetadata: () => ({ info: { Title: 'Text Only' } }),
+    getOutline: () => null,
+    getPageIndex: () => 0,
+    getDestination: () => null,
+  };
+  const textBook = await importPdf(new ArrayBuffer(8), 'text-only.pdf', textOnlyLoader);
+  assert.equal(textBook.ocrPages, undefined);
+
+  const partialFailLoader = {
+    numPages: 2,
+    getPage: () => ({
+      getViewport: () => ({ width: 800, height: 1200 }),
+      getTextContent: () => ({ items: [] }),
+    }),
+    getMetadata: () => ({ info: { Title: 'Partial OCR' } }),
+    getOutline: () => null,
+    getPageIndex: () => 0,
+    getDestination: () => null,
+  };
+  const scannedBook = await importPdf(new ArrayBuffer(8), 'partial.pdf', partialFailLoader, {
+    ocr: 'force',
+    recognizePage: async ({ pageIndex }) => {
+      if (pageIndex === 0) throw new Error('page 1 failed');
+      // Omit pageIndex intentionally (matching recognizeCanvas) to verify pdfImporter injects it.
+      return {
+        pageWidth: 800,
+        pageHeight: 1200,
+        engineUsed: 'ndlocr-lite',
+        elapsedMs: 11,
+        warnings: [],
+        boxes: [{ x: 500, y: 120, width: 30, height: 300, text: '二頁目のみ認識成功。', confidence: 0.92, role: 'main', vertical: true }],
+      };
+    },
+  });
+  assert.equal(scannedBook.ocrPages?.length, 1);
+  assert.equal(scannedBook.ocrPages?.[0].pageKey, 'pdf:page:2');
+  assert.equal(scannedBook.ocrPages?.[0].pageResult.pageIndex, 1);
+  assert.equal(scannedBook.warnings.some(w => w.code === 'ocr-pages-failed' && w.count === 1), true);
 });

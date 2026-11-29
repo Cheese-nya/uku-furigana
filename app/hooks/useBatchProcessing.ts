@@ -201,7 +201,7 @@ export function useBatchProcessing({
         const libraryBook = item.bookId ? libraryDbRef.current.books[item.bookId] : undefined;
         if (item.bookId) {
           if (!libraryBook) throw new Error('台本库里已经找不到这本书');
-          textContent = libraryBook.content;
+          textContent = withoutImageLines(libraryBook.content);
           // Library overrides are keyed with LF line endings, which is what the book content uses.
           importedOverrides = libraryBook.sourceOverrides;
           importedCues = libraryBook.srtCues || [];

@@ -1,0 +1,4 @@
+.generated_fixtures/
+.artifacts/
+__pycache__/
+*.pyc

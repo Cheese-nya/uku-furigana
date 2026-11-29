@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useState, useEffect, useMemo, useRef } from 'react';
 import { GlassToast } from './components/GlassToast';
 import { ReadingToolsSheet } from './components/ReadingToolsSheet';
 import { useReadingTools } from './hooks/useReadingTools';
@@ -9,6 +9,7 @@ import type { BookFormat } from './utils/libraryDatabase';
 import { sortImageFilesNaturally } from './utils/imageImporter';
 import { ImportError } from './utils/importErrors';
 import { withoutImageLines, type ImportProgress } from './utils/bookAssets';
+import { plainScriptLines } from './utils/plainScript';
 import { Sidebar } from './components/Sidebar';
 import { SettingsMenu } from './components/SettingsMenu';
 import { PixivAccountSheet } from './components/PixivAccountSheet';
@@ -259,6 +260,30 @@ export default function DubbingStudioApp() {
   const dictionaryStatus = engine.status;
   const readingTools = useReadingTools({ analyze, t, engineReady: engine.status !== 'loading', readerOpen: activeTab === 'reader', onNameDictionaryImported: retryEngine });
   const isKuromojiLoading = dictionaryStatus === 'loading';
+  const annotateReaderText = useCallback(
+    (text: string, signal?: AbortSignal) => {
+      if (dictionaryStatus === 'loading') {
+        return Promise.resolve(plainScriptLines(text));
+      }
+      return annotate(
+        {
+          text,
+          rubyType,
+          glossary: glossaryEntries,
+          sourceOverrides: [],
+          overrides: documentCorrections,
+          learned: learnedReadings,
+          documentId,
+        },
+        signal,
+      );
+    },
+    [dictionaryStatus, annotate, rubyType, glossaryEntries, documentCorrections, learnedReadings, documentId],
+  );
+  const readerAnnotationRevision = useMemo(
+    () => `${rubyType}:${dictionaryStatus}:${glossaryEntries.length}:${documentCorrections.length}:${learnedReadings.length}:${documentId}`,
+    [rubyType, dictionaryStatus, glossaryEntries.length, documentCorrections.length, learnedReadings.length, documentId],
+  );
 
   const reviewTargets = annotatedLines.flatMap(line => {
     const targets: Array<{ lineId: string; tokenIndex: number; endIndex: number; token: typeof line.tokens[number]; surface: string; reading: string; alternatives: string[]; context: string }> = [];
@@ -1167,6 +1192,8 @@ export default function DubbingStudioApp() {
             t={t}
             book={activeBook}
             annotatedLines={annotatedLines}
+            annotateText={annotateReaderText}
+            annotationRevision={readerAnnotationRevision}
             isProcessing={isAnnotating}
             rubyType={rubyType}
             onRubyTypeChange={setRubyType}

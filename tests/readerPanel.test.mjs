@@ -167,6 +167,10 @@ test('设置菜单：语言、外观（自动/浅色/深色）、学到的读音
 });
 
 test('外壳：桌面玻璃侧栏，手机 52px 玻璃 Tab 栏（无额外按钮）', () => {
+  assert.ok(sidebar.includes('data-testid="app-brand-icon"'), 'sidebar renders the app icon');
+  assert.ok(sidebar.includes('src="./logo.png"'), 'sidebar icon points to ./logo.png');
+  assert.equal(sidebar.includes('>ふ<'), false, 'sidebar must not use the old ふ placeholder badge');
+  assert.ok(existsSync(fileURLToPath(new URL('../public/logo.png', import.meta.url))), 'public/logo.png must exist');
   assert.ok(sidebar.includes('data-testid="app-brand-title"'));
   assert.ok(sidebar.includes('t.settingsTitle'), 'sidebar keeps the mockup settings row');
   assert.ok(mobileNav.includes('h-[52px]') && mobileNav.includes('glass glass-solid glass-nav') && mobileNav.includes('<LiquidSelector'));
@@ -315,4 +319,42 @@ test('Liquid Glass v2：弹窗无嵌套模糊、浮层自适应视口、目录�
   assert.ok(glossary.includes('visible.length === 0'), 'GlossaryModal renders an explicit empty state');
   assert.ok(source.includes('hudVisible || navigation.running || aaOpen || tocOpen'), 'ReaderPanel hides bottom progress bar when TOC is open');
   assert.ok(source.includes('{!isVertical && <div className="scroll-edge'), 'ReaderPanel omits top scroll-edge blur in vertical mode');
+});
+
+test('阅读器：M3 原版 PDF/EPUB 阅读器集成、降级提示、page.tsx 注音传递与多语言文案完整', () => {
+  const pageSource = read('../app/page.tsx');
+  const tocSource = read('../app/components/TocCard.tsx');
+  const i18n = loadTypescript('../app/utils/i18n.ts').translations;
+
+  assert.ok(source.includes('loadBookSource'), 'ReaderPanel loads stored book source binary');
+  assert.ok(source.includes('<PdfOriginalReader'), 'ReaderPanel mounts PdfOriginalReader');
+  assert.ok(source.includes('<EpubOriginalReader'), 'ReaderPanel mounts EpubOriginalReader');
+  assert.ok(source.includes('data-testid="reader-legacy-fallback-notice"'), 'ReaderPanel renders legacy fallback notice');
+  assert.ok(source.includes('data-testid="reader-switch-original-btn"'), 'ReaderPanel allows switching back from reflow to original');
+  assert.ok(pageSource.includes('annotateText={annotateReaderText}'), 'app/page.tsx passes annotateText to ReaderPanel');
+  assert.ok(pageSource.includes('annotationRevision={readerAnnotationRevision}'), 'app/page.tsx passes annotationRevision to ReaderPanel');
+  assert.ok(tocSource.includes('totalSourcePages') && tocSource.includes('onJumpPage'), 'TocCard supports page jump without pageStarts');
+
+  const requiredKeys = [
+    'readerLoadingOriginal',
+    'readerOriginalView',
+    'readerReflowView',
+    'readerLegacyFallbackNotice',
+    'readerPdfZoomFitWidth',
+    'readerPdfZoomFitPage',
+    'readerPdfZoomIn',
+    'readerPdfZoomOut',
+    'readerPdfLoadError',
+    'readerPdfPasswordPrompt',
+    'readerEpubLoadError',
+    'readerEpubPrevSpine',
+    'readerEpubNextSpine',
+    'readerEpubSpineOf',
+    'readerOcrPageAction',
+  ];
+  for (const locale of ['zh-CN', 'en']) {
+    for (const key of requiredKeys) {
+      assert.ok(typeof i18n[locale][key] === 'string' && i18n[locale][key].length > 0, `${locale}.${key} must be non-empty`);
+    }
+  }
 });

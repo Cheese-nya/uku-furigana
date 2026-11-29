@@ -118,6 +118,25 @@ export function filterRubyBoxes(
   });
 }
 
+/** DEIM may return a whole line and a second, partially recognized box on the same baseline. */
+export function deduplicateOcrLines(boxes: readonly OcrRawBox[]): OcrRawBox[] {
+  const score = (box: OcrRawBox) => box.confidence * Math.sqrt(box.vertical ? box.height : box.width);
+  const distinct: OcrRawBox[] = [];
+  for (const box of [...boxes].sort((a, b) => score(b) - score(a))) {
+    const duplicate = distinct.some(line => {
+      if (line.vertical !== box.vertical) return false;
+      const overlapX = Math.min(line.x + line.width, box.x + box.width) - Math.max(line.x, box.x);
+      const overlapY = Math.min(line.y + line.height, box.y + box.height) - Math.max(line.y, box.y);
+      if (box.vertical) {
+        return overlapX >= 0.55 * Math.max(line.width, box.width) && overlapY >= 0.72 * Math.min(line.height, box.height);
+      }
+      return overlapX >= 0.72 * Math.min(line.width, box.width) && overlapY >= 0.55 * Math.max(line.height, box.height);
+    });
+    if (!duplicate) distinct.push(box);
+  }
+  return distinct;
+}
+
 function findLargestCleanGap(
   intervals: Array<{ start: number; end: number; idx: number }>,
   minGap: number,

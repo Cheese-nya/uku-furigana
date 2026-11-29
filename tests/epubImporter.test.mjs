@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { DOMParser } from '@xmldom/xmldom';
 import JSZip from 'jszip';
@@ -7,8 +9,14 @@ import { loadTypescript } from './loadTypescript.mjs';
 globalThis.DOMParser = DOMParser;
 
 const { importEpub } = loadTypescript('../app/utils/epubImporter.ts');
-const { IMAGE_LINE, imageLine } = loadTypescript('../app/utils/bookAssets.ts');
+const { IMAGE_LINE, imageLine, withoutImageLines } = loadTypescript('../app/utils/bookAssets.ts');
 const { validateRubyOverrides } = loadTypescript('../app/utils/rubyOverrides.ts');
+const { plainScriptLines } = loadTypescript('../app/utils/plainScript.ts');
+const { generateSRT } = loadTypescript('../app/utils/furigana.ts');
+const { generateTXT } = loadTypescript('../app/utils/srt.ts');
+const { buildDocxBlob } = loadTypescript('../app/utils/docxExporter.ts');
+const { buildEpubBlob } = loadTypescript('../app/utils/epubExporter.ts');
+const { buildPdfBlob } = loadTypescript('../app/utils/pdfExporter.ts');
 
 async function buildEpubBuffer(files) {
   const zip = new JSZip();
@@ -704,4 +712,114 @@ test('importEpub preserves hr breaks, strips rt in TOC links, falls back broken 
   assert.ok(book.text.split('\n').includes('---'));
   assert.deepEqual(book.chapters.map(c => c.title), ['第一章', '第二章']);
   assert.deepEqual(book.overrides.map(o => `${o.surface}:${o.reading}`), ['食:た']);
+});
+
+test('importEpub allows image-only fixed-layout, reflowable, and sole-spine cover EPUBs while still rejecting truly empty EPUBs', async () => {
+  const png1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const png2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+
+  // 1. Image-only fixed-layout EPUB
+  const fixedOpf = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+  <metadata>
+    <dc:title>Manga Fixed</dc:title>
+    <meta property="rendition:layout">pre-paginated</meta>
+  </metadata>
+  <manifest>
+    <item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p2" href="p2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="i1" href="img/1.png" media-type="image/png"/>
+    <item id="i2" href="img/2.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="p1"/><itemref idref="p2"/></spine>
+</package>`;
+  const fixedBuf = await buildEpubBuffer({
+    'OEBPS/content.opf': fixedOpf,
+    'OEBPS/img/1.png': png1,
+    'OEBPS/img/2.png': png2,
+    'OEBPS/p1.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="img/1.png" width="800" height="1200"/></body></html>',
+    'OEBPS/p2.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="img/2.png" width="800" height="1200"/></body></html>',
+  });
+  const fixedBook = await importEpub(fixedBuf, 'manga-fixed.epub', new DOMParser());
+  assert.equal(fixedBook.images.length, 2);
+  assert.equal(fixedBook.text, `${imageLine('img-1')}\n${imageLine('img-2')}`);
+  assert.ok(fixedBook.warnings.some(w => w.code === 'fixed-layout'));
+  assert.equal(fixedBook.warnings.some(w => w.code === 'low-text'), false);
+
+  // 2. Image-only reflowable EPUB emits low-text warning
+  const reflowOpf = fixedOpf.replace('<meta property="rendition:layout">pre-paginated</meta>', '');
+  const reflowBuf = await buildEpubBuffer({
+    'OEBPS/content.opf': reflowOpf,
+    'OEBPS/img/1.png': png1,
+    'OEBPS/img/2.png': png2,
+    'OEBPS/p1.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="img/1.png"/></body></html>',
+    'OEBPS/p2.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="img/2.png"/></body></html>',
+  });
+  const reflowBook = await importEpub(reflowBuf, 'manga-reflow.epub', new DOMParser());
+  assert.equal(reflowBook.images.length, 2);
+  assert.ok(reflowBook.warnings.some(w => w.code === 'low-text'));
+
+  // 3. Sole-spine cover-image EPUB is NOT emptied
+  const soleOpf = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+  <metadata><dc:title>Single Cover</dc:title></metadata>
+  <manifest>
+    <item id="cov" href="img/cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="p1"/></spine>
+</package>`;
+  const soleBuf = await buildEpubBuffer({
+    'OEBPS/content.opf': soleOpf,
+    'OEBPS/img/cover.png': png1,
+    'OEBPS/p1.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="img/cover.png"/></body></html>',
+  });
+  const soleBook = await importEpub(soleBuf, 'sole.epub', new DOMParser());
+  assert.equal(soleBook.images.length, 1);
+  assert.equal(soleBook.text, imageLine('img-1'));
+
+  // 4. Truly empty EPUB still rejects with empty-book
+  const emptyOpf = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata><dc:title xmlns:dc="http://purl.org/dc/elements/1.1/">Empty</dc:title></metadata>
+  <manifest><item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="p1"/></spine>
+</package>`;
+  const emptyBuf = await buildEpubBuffer({
+    'OEBPS/content.opf': emptyOpf,
+    'OEBPS/p1.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>   </p></body></html>',
+  });
+  await assert.rejects(
+    () => importEpub(emptyBuf, 'empty.epub', new DOMParser()),
+    err => err?.code === 'empty-book',
+  );
+
+  // 5. Workbench/Batch/Export non-regression on stripped image-only content
+  const stripped = withoutImageLines(fixedBook.text);
+  assert.equal(stripped, '');
+  const lines = plainScriptLines(stripped);
+  assert.equal(generateTXT(lines, false), '');
+  assert.ok(typeof generateSRT(lines) === 'string');
+  const docx = await buildDocxBlob(lines, 'hiragana');
+  const epub = await buildEpubBlob(lines, { title: 'Manga Fixed' });
+  const root = new URL('../', import.meta.url).pathname;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    const target = String(url);
+    if (target.endsWith('/fonts/NotoSansJP-Regular.ttf')) {
+      const buf = readFileSync(join(root, 'public/fonts/NotoSansJP-Regular.ttf'));
+      return { ok: true, status: 200, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+    }
+    if (target.endsWith('/fonts/hb-subset.wasm')) {
+      const buf = readFileSync(join(root, 'public/fonts/hb-subset.wasm'));
+      return { ok: true, status: 200, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+    }
+    throw new Error(`Unexpected fetch: ${target}`);
+  };
+  try {
+    const pdf = await buildPdfBlob(lines, { title: 'Manga Fixed' });
+    assert.ok(docx.size > 0 && epub.size > 0 && pdf.size > 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

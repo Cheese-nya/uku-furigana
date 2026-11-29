@@ -12,6 +12,7 @@ import {
 } from '../utils/ndlocrCodec';
 import { OcrModelStore, type OcrConfigData, type OcrModelKey } from '../utils/ocrModelStore';
 import type { OcrRawBox } from '../utils/ocrTypes';
+import { withOcrGlyphLayout } from '../utils/ocrGlyphLayout';
 
 type ParseqTier = Exclude<OcrModelKey, 'deim'>;
 
@@ -302,14 +303,14 @@ async function handleRecognize(request: Extract<OcrWorkerRequest, { type: 'RECOG
   send({
     type: 'RESULT',
     taskId,
-    result: {
+    result: withOcrGlyphLayout({
       pageWidth: width,
       pageHeight: height,
       boxes,
       engineUsed: 'ndlocr-lite',
       elapsedMs: Math.round(performance.now() - start),
       warnings: [],
-    },
+    }, { data: rgba, width, height, colorSpace: 'srgb' }),
   });
 }
 

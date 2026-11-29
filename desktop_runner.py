@@ -8,11 +8,14 @@ import ntpath
 import os
 import re
 import time
+import math
+import shutil
 import socket
 import hashlib
 import logging
 import subprocess
 import threading
+import urllib.parse
 import urllib.request
 import json
 from logging.handlers import RotatingFileHandler
@@ -40,6 +43,11 @@ CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 15
 DOWNLOAD_CHUNK = 64 * 1024
 APPLY_WAIT_SECONDS = 30
+MAX_BOOK_SOURCE_BYTES = 512 * 1024 * 1024
+MAX_OCR_CACHE_BODY_BYTES = 32 * 1024 * 1024
+BOOK_STORAGE_CHUNK = 64 * 1024
+VALID_BOOK_FORMATS = ('pdf', 'epub')
+FORBIDDEN_PAGE_KEYS = frozenset({'__proto__', 'constructor', 'prototype'})
 
 
 def log_file(data_dir):
@@ -152,8 +160,303 @@ def get_bundle_dir():
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), 'out')
 
 
-def start_http_server(web_dir, port, ready_event, pixiv_session=None):
+def _validate_book_id(book_id):
+    if not isinstance(book_id, str) or not (0 < len(book_id) <= 512) or book_id.strip() == '':
+        raise ValueError('invalid-book-id')
+    if '\x00' in book_id or '/' in book_id or '\\' in book_id or '..' in book_id or book_id == '.':
+        raise ValueError('invalid-book-id')
+    return book_id
+
+
+def _validate_page_key(page_key):
+    if not isinstance(page_key, str) or not (0 < len(page_key) <= 1024) or page_key.strip() == '':
+        raise ValueError('invalid-page-key')
+    if page_key in FORBIDDEN_PAGE_KEYS:
+        raise ValueError('invalid-page-key')
+    if '\x00' in page_key or '\\' in page_key or page_key == '.':
+        raise ValueError('invalid-page-key')
+    if '..' in page_key.split('/'):
+        raise ValueError('invalid-page-key')
+    return page_key
+
+
+def _safe_storage_name(raw_key):
+    digest = hashlib.sha256(raw_key.encode('utf-8')).hexdigest()
+    prefix = re.sub(r'[^A-Za-z0-9_-]+', '_', raw_key).strip('_')[:24]
+    return f'{prefix}_{digest}' if prefix else digest
+
+
+def _contained_path(base_dir, *parts):
+    base = Path(base_dir).resolve()
+    target = base.joinpath(*parts).resolve()
+    if target != base and base not in target.parents:
+        raise ValueError('path-escape')
+    return target
+
+
+def _atomic_write_json(target_path, payload):
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target_path.parent / f'.{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp'
+    try:
+        with temporary.open('w', encoding='utf-8') as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target_path)
+    except Exception:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _is_valid_ocr_page_result(value):
+    if not isinstance(value, dict):
+        return False
+    pw = value.get('pageWidth')
+    ph = value.get('pageHeight')
+    if not (isinstance(pw, (int, float)) and not isinstance(pw, bool) and math.isfinite(pw)):
+        return False
+    if not (isinstance(ph, (int, float)) and not isinstance(ph, bool) and math.isfinite(ph)):
+        return False
+    return isinstance(value.get('boxes'), list)
+
+
+def _extract_api_book_id(raw_path, prefix, allow_meta_suffix=False):
+    if not raw_path.startswith(prefix):
+        return None
+    rest = raw_path[len(prefix):]
+    is_meta = False
+    if allow_meta_suffix and rest.endswith('/meta'):
+        is_meta = True
+        raw_book_id = rest[:-len('/meta')]
+    else:
+        raw_book_id = rest
+    if not raw_book_id or '/' in raw_book_id or '\\' in raw_book_id:
+        raise ValueError('invalid-book-id')
+    lower = raw_book_id.lower()
+    if '..' in lower or '%2e%2e' in lower or '%2f' in lower or '%5c' in lower or '%00' in lower:
+        raise ValueError('invalid-book-id')
+    book_id = _validate_book_id(urllib.parse.unquote(raw_book_id))
+    return book_id, is_meta
+
+
+class DesktopBookStorage:
+    def __init__(self, data_dir):
+        root = Path(data_dir)
+        self._sources_dir = root / 'sources'
+        self._ocr_cache_dir = root / 'ocr-cache'
+        self._sources_lock = threading.Lock()
+        self._ocr_lock = threading.Lock()
+        self._logger = logging.getLogger('uku.storage')
+
+    def _source_paths(self, book_id):
+        _validate_book_id(book_id)
+        safe_id = _safe_storage_name(book_id)
+        bin_path = _contained_path(self._sources_dir, f'{safe_id}.bin')
+        meta_path = _contained_path(self._sources_dir, f'{safe_id}.meta.json')
+        return bin_path, meta_path
+
+    def save_book_source_stream(self, book_id, fmt, file_name, mime_type, rfile, content_length):
+        bin_path, meta_path = self._source_paths(book_id)
+        if fmt not in VALID_BOOK_FORMATS:
+            raise ValueError('invalid-book-format')
+        if not isinstance(content_length, int) or content_length < 0:
+            raise ValueError('invalid-content-length')
+        if content_length > MAX_BOOK_SOURCE_BYTES:
+            raise ValueError('payload-too-large')
+
+        clean_name = file_name.strip() if isinstance(file_name, str) else ''
+        if not clean_name:
+            clean_name = f'{book_id}.{fmt}'
+        default_mime = 'application/epub+zip' if fmt == 'epub' else 'application/pdf'
+        clean_mime = mime_type.split(';')[0].strip() if isinstance(mime_type, str) else ''
+        if not clean_mime:
+            clean_mime = default_mime
+
+        self._sources_dir.mkdir(parents=True, exist_ok=True)
+        bin_tmp = self._sources_dir / f'.{bin_path.name}.{os.getpid()}.{threading.get_ident()}.tmp'
+        bytes_written = 0
+        try:
+            with bin_tmp.open('wb') as handle:
+                remaining = content_length
+                while remaining > 0:
+                    chunk = rfile.read(min(BOOK_STORAGE_CHUNK, remaining))
+                    if not chunk:
+                        raise ValueError('truncated-body')
+                    handle.write(chunk)
+                    bytes_written += len(chunk)
+                    remaining -= len(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if bytes_written != content_length:
+                raise ValueError('truncated-body')
+
+            meta = {
+                'bookId': book_id,
+                'format': fmt,
+                'fileName': clean_name,
+                'mimeType': clean_mime,
+                'byteLength': bytes_written,
+                'updatedAt': int(time.time() * 1000),
+            }
+            with self._sources_lock:
+                os.replace(bin_tmp, bin_path)
+                _atomic_write_json(meta_path, meta)
+            return meta
+        except Exception:
+            try:
+                bin_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _read_meta_unlocked(self, bin_path, meta_path):
+        if not bin_path.is_file() or not meta_path.is_file():
+            return None
+        try:
+            with meta_path.open('r', encoding='utf-8') as handle:
+                meta = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(meta, dict) or meta.get('format') not in VALID_BOOK_FORMATS:
+            return None
+        try:
+            bin_size = bin_path.stat().st_size
+        except OSError:
+            return None
+        return meta, bin_size
+
+    def get_book_source_meta(self, book_id):
+        bin_path, meta_path = self._source_paths(book_id)
+        with self._sources_lock:
+            result = self._read_meta_unlocked(bin_path, meta_path)
+            if result is None:
+                return None
+            return result[0]
+
+    def send_book_source(self, book_id, send_headers, wfile, include_body=True):
+        bin_path, meta_path = self._source_paths(book_id)
+        with self._sources_lock:
+            result = self._read_meta_unlocked(bin_path, meta_path)
+            if result is None:
+                return False
+            meta, bin_size = result
+            send_headers(meta, bin_size)
+            if not include_body:
+                return True
+            try:
+                with bin_path.open('rb') as handle:
+                    while True:
+                        chunk = handle.read(BOOK_STORAGE_CHUNK)
+                        if not chunk:
+                            break
+                        wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return True
+
+    def delete_book_source(self, book_id):
+        bin_path, meta_path = self._source_paths(book_id)
+        with self._sources_lock:
+            try:
+                meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                bin_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _ocr_book_dir(self, book_id):
+        _validate_book_id(book_id)
+        safe_book = _safe_storage_name(book_id)
+        return _contained_path(self._ocr_cache_dir, safe_book)
+
+    def _ocr_page_path(self, book_id, page_key):
+        _validate_page_key(page_key)
+        book_dir = self._ocr_book_dir(book_id)
+        safe_page = _safe_storage_name(page_key)
+        return _contained_path(book_dir, f'{safe_page}.json')
+
+    def save_ocr_pages(self, book_id, entries):
+        if not isinstance(entries, list):
+            raise ValueError('invalid-ocr-entries')
+        validated = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError('invalid-ocr-entry')
+            page_key = _validate_page_key(entry.get('pageKey'))
+            page_result = entry.get('pageResult')
+            if not _is_valid_ocr_page_result(page_result):
+                raise ValueError('invalid-ocr-page-result')
+            path = self._ocr_page_path(book_id, page_key)
+            validated.append((page_key, page_result, path))
+        if not validated:
+            return 0
+        now_ms = int(time.time() * 1000)
+        with self._ocr_lock:
+            for page_key, page_result, path in validated:
+                record = {
+                    'bookId': book_id,
+                    'pageKey': page_key,
+                    'pageResult': page_result,
+                    'updatedAt': now_ms,
+                }
+                _atomic_write_json(path, record)
+        return len(validated)
+
+    def load_ocr_page(self, book_id, page_key):
+        path = self._ocr_page_path(book_id, page_key)
+        with self._ocr_lock:
+            if not path.is_file():
+                return None
+            try:
+                with path.open('r', encoding='utf-8') as handle:
+                    record = json.load(handle)
+            except (OSError, ValueError):
+                return None
+            if not isinstance(record, dict) or record.get('pageKey') != page_key:
+                return None
+            if not _is_valid_ocr_page_result(record.get('pageResult')):
+                return None
+            return record
+
+    def load_ocr_pages(self, book_id):
+        book_dir = self._ocr_book_dir(book_id)
+        pages = {}
+        with self._ocr_lock:
+            if not book_dir.is_dir():
+                return pages
+            for path in sorted(book_dir.glob('*.json')):
+                if path.name.startswith('.'):
+                    continue
+                try:
+                    with path.open('r', encoding='utf-8') as handle:
+                        record = json.load(handle)
+                    if not isinstance(record, dict):
+                        raise ValueError('not-dict')
+                    page_key = _validate_page_key(record.get('pageKey'))
+                    page_result = record.get('pageResult')
+                    if not _is_valid_ocr_page_result(page_result):
+                        raise ValueError('invalid-page-result')
+                    pages[page_key] = page_result
+                except (OSError, ValueError) as error:
+                    self._logger.warning('Skipping corrupt OCR cache file %s: %s', path, error)
+            return pages
+
+    def delete_ocr_cache(self, book_id):
+        book_dir = self._ocr_book_dir(book_id)
+        with self._ocr_lock:
+            if book_dir.is_dir():
+                shutil.rmtree(book_dir, ignore_errors=True)
+
+
+def start_http_server(web_dir, port, ready_event, pixiv_session=None, data_dir=None):
     """Start HTTP server and signal when ready."""
+    book_storage = DesktopBookStorage(data_dir) if data_dir is not None else None
+
     class QuietHandler(SimpleHTTPRequestHandler):
         # The Windows registry can map .js/.mjs to text/plain, and module workers (pdf.js) refuse
         # anything but a JavaScript type; the dictionary shards must arrive as plain bytes.
@@ -182,18 +485,233 @@ def start_http_server(web_dir, port, ready_event, pixiv_session=None):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_book_source_headers(self, meta, bin_size):
+            fmt = meta.get('format', 'pdf')
+            default_mime = 'application/epub+zip' if fmt == 'epub' else 'application/pdf'
+            mime_type = str(meta.get('mimeType') or default_mime)
+            file_name = str(meta.get('fileName') or f"{meta.get('bookId', 'book')}.{fmt}")
+            self.send_response(200)
+            self.send_header('Content-Type', mime_type)
+            self.send_header('Content-Length', str(bin_size))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Book-Format', fmt)
+            self.send_header('X-File-Name', urllib.parse.quote(file_name, safe=''))
+            self.send_header('X-Book-Byte-Length', str(meta.get('byteLength', bin_size)))
+            self.send_header('X-Book-Updated-At', str(meta.get('updatedAt', 0)))
+            self.end_headers()
+
+        def _handle_book_source_get(self, include_body):
+            parsed = urllib.parse.urlsplit(self.path)
+            if not parsed.path.startswith('/api/book-source/'):
+                return False
+            try:
+                extracted = _extract_api_book_id(parsed.path, '/api/book-source/', allow_meta_suffix=True)
+            except ValueError as error:
+                self._send_json(400, {'ok': False, 'error': str(error)})
+                return True
+            if extracted is None:
+                return False
+            if book_storage is None:
+                self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                return True
+            book_id, is_meta = extracted
+            if is_meta:
+                meta = book_storage.get_book_source_meta(book_id)
+                if meta is None:
+                    self._send_json(404, {'ok': False, 'error': 'not-found'})
+                    return True
+                if include_body:
+                    self._send_json(200, meta)
+                else:
+                    body = json.dumps(meta, ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                return True
+            found = book_storage.send_book_source(
+                book_id,
+                self._send_book_source_headers,
+                self.wfile,
+                include_body=include_body,
+            )
+            if not found:
+                self._send_json(404, {'ok': False, 'error': 'not-found'})
+            return True
+
+        def do_HEAD(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path.startswith('/api/book-source/'):
+                self._handle_book_source_get(include_body=False)
+                return
+            super().do_HEAD()
+
         def do_GET(self):
-            from urllib.parse import urlsplit, parse_qs
-            parsed = urlsplit(self.path)
+            parsed = urllib.parse.urlsplit(self.path)
             if parsed.path == '/api/native-ocr/status':
                 available = is_apple_vision_available()
                 self._send_json(200, {'available': available, 'engine': 'apple-vision' if available else None})
                 return
             if parsed.path == '/api/pixiv-ajax' and pixiv_session is not None:
-                status, result = pixiv_session.novel(parse_qs(parsed.query).get('id', [''])[0])
+                status, result = pixiv_session.novel(urllib.parse.parse_qs(parsed.query).get('id', [''])[0])
                 self._send_json(status, result)
                 return
+            if parsed.path.startswith('/api/book-source/'):
+                self._handle_book_source_get(include_body=True)
+                return
+            if parsed.path.startswith('/api/ocr-cache/'):
+                try:
+                    extracted = _extract_api_book_id(parsed.path, '/api/ocr-cache/', allow_meta_suffix=False)
+                except ValueError as error:
+                    self._send_json(400, {'ok': False, 'error': str(error)})
+                    return
+                if book_storage is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                book_id, _ = extracted
+                query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                if 'pageKey' in query:
+                    page_key = query['pageKey'][0]
+                    try:
+                        _validate_page_key(page_key)
+                    except ValueError as error:
+                        self._send_json(400, {'ok': False, 'error': str(error)})
+                        return
+                    record = book_storage.load_ocr_page(book_id, page_key)
+                    if record is None:
+                        self._send_json(404, {'ok': False, 'error': 'not-found'})
+                        return
+                    self._send_json(200, record)
+                    return
+                pages = book_storage.load_ocr_pages(book_id)
+                self._send_json(200, {'pages': pages})
+                return
             super().do_GET()
+
+        def do_PUT(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path.startswith('/api/book-source/'):
+                try:
+                    extracted = _extract_api_book_id(parsed.path, '/api/book-source/', allow_meta_suffix=False)
+                except ValueError as error:
+                    self._send_json(400, {'ok': False, 'error': str(error)})
+                    return
+                if book_storage is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                book_id, _ = extracted
+                raw_length = self.headers.get('Content-Length')
+                if raw_length is None:
+                    self._send_json(400, {'ok': False, 'error': 'invalid-content-length'})
+                    return
+                try:
+                    content_length = int(raw_length)
+                except ValueError:
+                    self._send_json(400, {'ok': False, 'error': 'invalid-content-length'})
+                    return
+                if content_length < 0:
+                    self._send_json(400, {'ok': False, 'error': 'invalid-content-length'})
+                    return
+                if content_length > MAX_BOOK_SOURCE_BYTES:
+                    self._send_json(413, {'ok': False, 'error': 'payload-too-large'})
+                    return
+                fmt = (self.headers.get('X-Book-Format') or '').strip().lower()
+                if fmt not in VALID_BOOK_FORMATS:
+                    self._send_json(400, {'ok': False, 'error': 'invalid-book-format'})
+                    return
+                raw_name = self.headers.get('X-File-Name') or ''
+                file_name = urllib.parse.unquote(raw_name) if raw_name else ''
+                mime_type = self.headers.get('Content-Type') or ''
+                try:
+                    meta = book_storage.save_book_source_stream(
+                        book_id, fmt, file_name, mime_type, self.rfile, content_length,
+                    )
+                except ValueError as error:
+                    code = 413 if str(error) == 'payload-too-large' else 400
+                    self._send_json(code, {'ok': False, 'error': str(error)})
+                    return
+                self._send_json(200, meta)
+                return
+
+            if parsed.path.startswith('/api/ocr-cache/'):
+                try:
+                    extracted = _extract_api_book_id(parsed.path, '/api/ocr-cache/', allow_meta_suffix=False)
+                except ValueError as error:
+                    self._send_json(400, {'ok': False, 'error': str(error)})
+                    return
+                if book_storage is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                book_id, _ = extracted
+                raw_length = self.headers.get('Content-Length')
+                if raw_length is None:
+                    self._send_json(400, {'ok': False, 'error': 'invalid-content-length'})
+                    return
+                try:
+                    content_length = int(raw_length)
+                except ValueError:
+                    self._send_json(400, {'ok': False, 'error': 'invalid-content-length'})
+                    return
+                if content_length <= 0 or content_length > MAX_OCR_CACHE_BODY_BYTES:
+                    status = 413 if content_length > MAX_OCR_CACHE_BODY_BYTES else 400
+                    self._send_json(status, {'ok': False, 'error': 'invalid-content-length'})
+                    return
+                raw_body = self.rfile.read(content_length)
+                try:
+                    payload = json.loads(raw_body.decode('utf-8'))
+                except (UnicodeDecodeError, ValueError):
+                    self._send_json(400, {'ok': False, 'error': 'invalid-json'})
+                    return
+                if not isinstance(payload, dict):
+                    self._send_json(400, {'ok': False, 'error': 'invalid-payload'})
+                    return
+                if 'entries' in payload:
+                    entries = payload['entries']
+                elif 'pageKey' in payload and 'pageResult' in payload:
+                    entries = [{'pageKey': payload['pageKey'], 'pageResult': payload['pageResult']}]
+                else:
+                    self._send_json(400, {'ok': False, 'error': 'invalid-payload'})
+                    return
+                try:
+                    saved = book_storage.save_ocr_pages(book_id, entries)
+                except ValueError as error:
+                    self._send_json(400, {'ok': False, 'error': str(error)})
+                    return
+                self._send_json(200, {'ok': True, 'saved': saved})
+                return
+
+            self._send_json(404, {'ok': False, 'error': 'not-found'})
+
+        def do_DELETE(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path.startswith('/api/book-source/'):
+                try:
+                    extracted = _extract_api_book_id(parsed.path, '/api/book-source/', allow_meta_suffix=False)
+                except ValueError as error:
+                    self._send_json(400, {'ok': False, 'error': str(error)})
+                    return
+                if book_storage is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                book_id, _ = extracted
+                book_storage.delete_book_source(book_id)
+                self._send_json(200, {'ok': True})
+                return
+            if parsed.path.startswith('/api/ocr-cache/'):
+                try:
+                    extracted = _extract_api_book_id(parsed.path, '/api/ocr-cache/', allow_meta_suffix=False)
+                except ValueError as error:
+                    self._send_json(400, {'ok': False, 'error': str(error)})
+                    return
+                if book_storage is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                book_id, _ = extracted
+                book_storage.delete_ocr_cache(book_id)
+                self._send_json(200, {'ok': True})
+                return
+            self._send_json(404, {'ok': False, 'error': 'not-found'})
 
         def do_POST(self):
             from urllib.parse import urlsplit
@@ -622,6 +1140,7 @@ class Api:
         self._corrections_lock = threading.Lock()
         self._library_lock = threading.Lock()
         self._telemetry_lock = threading.Lock()
+        self._book_storage = DesktopBookStorage(root)
 
     def load_corrections(self):
         with self._corrections_lock:
@@ -918,7 +1437,12 @@ def main():
     ready_event = threading.Event()
 
     api = Api(data_dir)
-    server_thread = threading.Thread(target=start_http_server, args=(web_dir, port, ready_event, api._pixiv), daemon=True)
+    server_thread = threading.Thread(
+        target=start_http_server,
+        args=(web_dir, port, ready_event, api._pixiv),
+        kwargs={'data_dir': data_dir},
+        daemon=True,
+    )
     server_thread.start()
 
     # Wait for the server thread to bind the port

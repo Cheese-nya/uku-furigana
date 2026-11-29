@@ -1,5 +1,6 @@
 import { getPlatform } from './appInfo';
 import { logEvent } from './appLog';
+import { withOcrGlyphLayout } from './ocrGlyphLayout';
 import { throwIfAborted } from './importErrors';
 import { loadOcrSettings } from './ocrSettings';
 import type { OcrEngineUsed, OcrPageResult, OcrProgress, OcrRawBox } from './ocrTypes';
@@ -159,7 +160,7 @@ export async function recognizeCanvas(
       options.onProgress?.({ stage: 'detect', current: 0, total: 1 });
       const visionResult = await recognizeCanvasWithAppleVision(canvas, options.signal);
       options.onProgress?.({ stage: 'recognize', current: 1, total: 1 });
-      return visionResult;
+      return attachOcrGlyphLayout(visionResult, canvas);
     } catch (error) {
       if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
         throw error;
@@ -185,4 +186,15 @@ export async function recognizeCanvas(
 
 export function releaseOcrResources(): void {
   loadedOcrClientModule?.getOcrWorkerClient().release();
+}
+
+/** Older cache entries and native OCR provide line boxes without glyph positions. */
+export function attachOcrGlyphLayout(result: OcrPageResult, canvas: HTMLCanvasElement): OcrPageResult {
+  if (!result.boxes.length) return result;
+  try {
+    const pixels = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
+    return pixels ? withOcrGlyphLayout(result, pixels) : result;
+  } catch {
+    return result;
+  }
 }

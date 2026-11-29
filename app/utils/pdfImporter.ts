@@ -108,6 +108,11 @@ export type PdfLoader =
   | PdfDocumentLike
   | ((data: ArrayBuffer) => Promise<PdfDocumentLike> | PdfDocumentLike);
 
+export interface PdfImportedBook extends ImportedBook {
+  /** Per-page OCR results collected during import so the reader cache can be seeded immediately. */
+  ocrPages?: Array<{ pageKey: string; pageResult: OcrPageResult }>;
+}
+
 export interface PdfImportOptions extends ImportOptions {
   /** Test seam: render page 1 as a cover without a DOM canvas. */
   renderCover?: (page: PdfPageLike) => Promise<EncodedImage | null>;
@@ -784,8 +789,9 @@ async function ocrScannedPdf(
   pageSizes: Map<number, { width: number; height: number }>,
   options: PdfImportOptions,
   filterRuby: boolean,
-): Promise<ImportedBook> {
+): Promise<PdfImportedBook> {
   const pageResults: OcrPageResult[] = [];
+  const ocrPages: Array<{ pageKey: string; pageResult: OcrPageResult }> = [];
   let pagesFailed = 0;
 
   // Render page 1's cover before cleaning up page 1 so the scanned PDF keeps its cover.
@@ -809,6 +815,10 @@ async function ocrScannedPdf(
     try {
       const result = await recognizePdfPage(page, pageIndex, size, options, filterRuby);
       pageResults.push(result);
+      ocrPages.push({
+        pageKey: `pdf:page:${pageNum}`,
+        pageResult: { ...result, pageIndex },
+      });
     } catch (error) {
       if (error instanceof ImportError && error.code === 'cancelled') throw error;
       if (options.signal?.aborted) throw new ImportError('cancelled', 'Import cancelled');
@@ -874,6 +884,7 @@ async function ocrScannedPdf(
     ...(docResult.pageStarts.length ? { pageStarts: docResult.pageStarts } : {}),
     ...(pageLabels ? { pageLabels } : {}),
     ...(cover ? { cover } : {}),
+    ...(ocrPages.length ? { ocrPages } : {}),
   };
 }
 
@@ -882,7 +893,7 @@ export async function importPdf(
   fileName: string,
   loader?: PdfLoader,
   options: PdfImportOptions = {},
-): Promise<ImportedBook> {
+): Promise<PdfImportedBook> {
   report(options, { stage: 'reading', current: 0 });
   throwIfAborted(options.signal);
 
@@ -1080,6 +1091,7 @@ export async function importPdf(
   // Hybrid PDFs: pages with almost no text layer (<10 chars) and a scanned image are OCR'd individually.
   const ocrParagraphsByPage = new Map<number, string[]>();
   const ocrSucceededPages = new Set<number>();
+  const hybridOcrPages: Array<{ pageKey: string; pageResult: OcrPageResult }> = [];
   let hybridOcrLowConfidence = false;
   let hybridOcrFailed = 0;
   if (canUseOcr) {
@@ -1098,6 +1110,10 @@ export async function importPdf(
         if (ocrChars >= 10 && ocrParagraphs.length > 0) {
           ocrParagraphsByPage.set(stat.pageIndex, ocrParagraphs);
           ocrSucceededPages.add(stat.pageIndex);
+          hybridOcrPages.push({
+            pageKey: `pdf:page:${stat.pageIndex + 1}`,
+            pageResult: { ...result, pageIndex: stat.pageIndex },
+          });
           if (pageDoc.warnings.some(w => w.code === 'ocr-low-confidence')) hybridOcrLowConfidence = true;
         }
       } catch (error) {
@@ -1474,6 +1490,7 @@ export async function importPdf(
     ...(pageStarts.length ? { pageStarts } : {}),
     ...(pageLabels ? { pageLabels } : {}),
     ...(cover ? { cover } : {}),
+    ...(hybridOcrPages.length ? { ocrPages: hybridOcrPages } : {}),
   };
   } finally {
     try {

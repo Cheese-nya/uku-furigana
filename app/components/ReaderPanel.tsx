@@ -30,14 +30,35 @@ import { plainScriptLines } from '../utils/plainScript';
 import type { ReaderTools } from '../utils/readingTools';
 import { useReaderNavigation } from '../hooks/useReaderNavigation';
 import { ReaderTapGesture, sidePageDirection } from '../utils/readerNavigation';
+import { loadBookOcrPages } from '../utils/ocrCacheStore';
+import type { OcrPageResult } from '../utils/ocrTypes';
+import { loadBookSource, type StoredBookSource } from '../utils/bookSourceStore';
+import { isBookmarkOnPdfPage, pageForLine } from '../utils/pdfReaderUtils';
+import { isBookmarkInSpine, type EpubSpineRange } from '../utils/epubReaderUtils';
+import {
+  PdfOriginalReader,
+  type PdfOriginalReaderHandle,
+  type PdfPageOverlayContext,
+} from './PdfOriginalReader';
+import {
+  EpubOriginalReader,
+  type EpubOriginalReaderHandle,
+  type EpubSpineRenderContext,
+} from './EpubOriginalReader';
 
 type RubyMode = 'hiragana' | 'katakana' | 'romaji';
 export type { ReaderFontFamily, ReaderWritingMode } from '../utils/readerPreferences';
+
+type SourceLoadState =
+  | { bookId: string | null; status: 'idle' | 'loading' | 'missing' | 'error' }
+  | { bookId: string; status: 'ready'; source: StoredBookSource };
 
 export interface ReaderPanelProps {
   t: Translations;
   book: BookItem | null;
   annotatedLines: ScriptLine[];
+  annotateText?: (text: string, signal?: AbortSignal) => Promise<ScriptLine[]>;
+  annotationRevision?: string;
   isProcessing: boolean;
   rubyType: RubyMode;
   onRubyTypeChange: (mode: RubyMode) => void;
@@ -54,6 +75,9 @@ export interface ReaderPanelProps {
   onEditToken?: (lineId: string, tokenIndex: number) => void;
   onActiveChapterRangeChange?: (range: { start: number; end: number } | null) => void;
   aiReview?: TypographyPopoverProps['aiReview'];
+  renderPdfPageOverlay?: (ctx: PdfPageOverlayContext) => React.ReactNode;
+  onEpubSpineRendered?: (ctx: EpubSpineRenderContext) => void;
+  renderEpubImageOverlay?: (ctx: EpubSpineRenderContext) => React.ReactNode;
 }
 
 const FONT_STACK: Record<ReaderFontFamily, string> = {
@@ -75,8 +99,9 @@ const fill = (template: string, values: Record<string, string | number>) =>
  * the bottom (back, auto-read, bookmark, navigation, title + progress, ruby toggle, Aa).
  */
 export function ReaderPanel({
-  t, book, annotatedLines, isProcessing, rubyType, onRubyTypeChange, onUpdateProgress, onGoToLibrary,
+  t, book, annotatedLines, annotateText, annotationRevision = '', isProcessing, rubyType, onRubyTypeChange, onUpdateProgress, onGoToLibrary,
   tools, dictTitles, locale, error, onAddBookmark, onRemoveBookmark, onEditToken, onActiveChapterRangeChange, aiReview,
+  renderPdfPageOverlay, onEpubSpineRendered, renderEpubImageOverlay,
 }: ReaderPanelProps) {
   const [prefs, setPrefs] = useState<ReaderPrefs>(loadReaderPrefs);
   const [hudVisible, setHudVisible] = useState(true);
@@ -144,6 +169,60 @@ export function ReaderPanel({
   const [currentLine, setCurrentLine] = useState(() => book?.readingProgress.lineIndex ?? 0);
   const [tocOpen, setTocOpen] = useState(false);
   const [tocInitialTab, setTocInitialTab] = useState<TocCardTab>('toc');
+  const [viewMode, setViewMode] = useState<'original' | 'reflow'>('original');
+  const [sourceState, setSourceState] = useState<SourceLoadState>({ bookId: null, status: 'idle' });
+  const [legacyNoticeDismissed, setLegacyNoticeDismissed] = useState(false);
+  const [ocrSearchCache, setOcrSearchCache] = useState<{ bookId: string; pages: Record<string, OcrPageResult> } | null>(null);
+  const [activeSearchText, setActiveSearchText] = useState('');
+  const [searchHighlightPage, setSearchHighlightPage] = useState<number | null>(null);
+  const [pdfMeta, setPdfMeta] = useState<{ pageNumber: number; numPages: number; pageLabel: string }>({
+    pageNumber: 1,
+    numPages: 0,
+    pageLabel: '',
+  });
+  const [epubMeta, setEpubMeta] = useState<{ spineIndex: number; spineCount: number; ranges: EpubSpineRange[] }>({
+    spineIndex: 0,
+    spineCount: 0,
+    ranges: [],
+  });
+  const pdfReaderRef = useRef<PdfOriginalReaderHandle | null>(null);
+  const epubReaderRef = useRef<EpubOriginalReaderHandle | null>(null);
+
+  const isOriginalCandidate = book?.format === 'pdf' || book?.format === 'epub';
+  const sourceLoading = Boolean(
+    book && isOriginalCandidate && (sourceState.bookId !== book.bookId || sourceState.status === 'loading'),
+  );
+  const activePdfSource =
+    book?.format === 'pdf' &&
+    sourceState.bookId === book.bookId &&
+    sourceState.status === 'ready' &&
+    viewMode === 'original'
+      ? sourceState.source
+      : null;
+  const activeEpubSource =
+    book?.format === 'epub' &&
+    sourceState.bookId === book.bookId &&
+    sourceState.status === 'ready' &&
+    viewMode === 'original'
+      ? sourceState.source
+      : null;
+  const isLegacyFallback = Boolean(
+    book &&
+    isOriginalCandidate &&
+    sourceState.bookId === book.bookId &&
+    (sourceState.status === 'missing' || sourceState.status === 'error'),
+  );
+  const isOriginalActive = Boolean(activePdfSource || activeEpubSource);
+  const searchBookId = isOriginalActive && tocOpen ? book?.bookId : undefined;
+  useEffect(() => {
+    if (!searchBookId) return;
+    let cancelled = false;
+    void loadBookOcrPages(searchBookId).then(pages => {
+      if (!cancelled) setOcrSearchCache({ bookId: searchBookId, pages });
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [searchBookId]);
+
   const sourcePage = sourcePageLabel(book?.pageStarts, book?.pageLabels, currentLine);
   const range = chaptered && chapters[chapter]
     ? { start: chapters[chapter].startLine, end: Math.min(Math.max(0, lines.length - 1), chapters[chapter].endLine) }
@@ -192,9 +271,38 @@ export function ReaderPanel({
     setAaOpen(false);
     setTocOpen(false);
     setSearchHighlight(null);
+    setSearchHighlightPage(null);
+    setActiveSearchText('');
+    setViewMode('original');
+    setLegacyNoticeDismissed(false);
+    setPdfMeta({ pageNumber: 1, numPages: 0, pageLabel: '' });
+    setEpubMeta({ spineIndex: 0, spineCount: 0, ranges: [] });
     setChapter(chapterOf(book?.readingProgress.lineIndex ?? 0));
     setCurrentLine(book?.readingProgress.lineIndex ?? 0);
   }
+
+  const bookFormat = book?.format ?? null;
+  useEffect(() => {
+    const id = book?.bookId ?? null;
+    if (!id || (bookFormat !== 'pdf' && bookFormat !== 'epub')) return;
+    let cancelled = false;
+    void loadBookSource(id)
+      .then(source => {
+        if (cancelled) return;
+        setSourceState(
+          source
+            ? { bookId: id, status: 'ready', source }
+            : { bookId: id, status: 'missing' },
+        );
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setSourceState({ bookId: id, status: 'error' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [book?.bookId, bookFormat]);
 
   const processScroll = useCallback(() => {
     const article = articleRef.current;
@@ -428,7 +536,7 @@ export function ReaderPanel({
 
   const navigation = useReaderNavigation({
     bookId, chapter, chapterCount: chaptered ? chapters.length : 1,
-    ready: Boolean(bookId) && lines.length > 0,
+    ready: Boolean(bookId) && lines.length > 0 && !isOriginalActive && !sourceLoading,
     suspended: aaOpen || tocOpen || lookup !== null || translationDragging,
     prefs, scrollerRef, articleRef,
     isAdjusting: () => translationAnchor.isAdjusting.current || fontAnchorRef.current !== null || pendingChapterEdge.current !== null || resumeLineRef.current !== null,
@@ -440,18 +548,29 @@ export function ReaderPanel({
   const bookBookmarks = book?.bookmarks;
   const activeBookmark = useMemo(() => {
     if (!bookBookmarks?.length) return undefined;
+    if (activePdfSource && pdfMeta.numPages > 0) {
+      return bookBookmarks.find(bm =>
+        isBookmarkOnPdfPage(bm.lineIndex, pdfMeta.pageNumber, book?.pageStarts, lines.length, pdfMeta.numPages),
+      );
+    }
+    if (activeEpubSource && epubMeta.ranges.length > 1) {
+      return bookBookmarks.find(bm => isBookmarkInSpine(bm.lineIndex, epubMeta.spineIndex, epubMeta.ranges));
+    }
     return bookBookmarks.find(bm => Math.abs(bm.lineIndex - currentLine) <= 2);
-  }, [bookBookmarks, currentLine]);
+  }, [bookBookmarks, currentLine, activePdfSource, pdfMeta.numPages, pdfMeta.pageNumber, book?.pageStarts, lines.length, activeEpubSource, epubMeta.ranges, epubMeta.spineIndex]);
 
   const toggleBookmarkAtCurrent = useCallback(() => {
     if (!book) return;
     if (activeBookmark) {
       onRemoveBookmark?.(activeBookmark.id);
+    } else if (activePdfSource && pdfMeta.numPages > 0) {
+      const label = fill(t.readerSourcePage, { page: pdfMeta.pageLabel || String(pdfMeta.pageNumber) });
+      onAddBookmark?.(currentLine, label);
     } else {
       const label = chaptered ? chapters[chapter]?.title : book.title;
       onAddBookmark?.(currentLine, label);
     }
-  }, [activeBookmark, book, chapter, chaptered, chapters, currentLine, onAddBookmark, onRemoveBookmark]);
+  }, [activeBookmark, book, activePdfSource, pdfMeta.numPages, pdfMeta.pageLabel, pdfMeta.pageNumber, t.readerSourcePage, chapter, chaptered, chapters, currentLine, onAddBookmark, onRemoveBookmark]);
 
   // Keyboard shortcuts for desktop reading (arrow/Space page turn, b bookmark, t TOC, / search)
   useEffect(() => {
@@ -482,21 +601,29 @@ export function ReaderPanel({
         setTocOpen(open => !open);
       } else if (event.key === 'PageDown' || (event.key === ' ' && !event.shiftKey)) {
         event.preventDefault();
-        void navigation.turnPage(1);
+        if (activePdfSource) pdfReaderRef.current?.turnPage(1);
+        else if (activeEpubSource) epubReaderRef.current?.turnPage(1);
+        else void navigation.turnPage(1);
       } else if (event.key === 'PageUp' || (event.key === ' ' && event.shiftKey)) {
         event.preventDefault();
-        void navigation.turnPage(-1);
+        if (activePdfSource) pdfReaderRef.current?.turnPage(-1);
+        else if (activeEpubSource) epubReaderRef.current?.turnPage(-1);
+        else void navigation.turnPage(-1);
       } else if (event.key === 'ArrowRight') {
         event.preventDefault();
-        void navigation.turnPage(isVertical ? -1 : 1);
+        if (activePdfSource) { const reader = pdfReaderRef.current; reader?.jumpToPage(reader.getCurrentPage() + 1); }
+        else if (activeEpubSource) epubReaderRef.current?.turnPage(1);
+        else void navigation.turnPage(isVertical ? -1 : 1);
       } else if (event.key === 'ArrowLeft') {
         event.preventDefault();
-        void navigation.turnPage(isVertical ? 1 : -1);
+        if (activePdfSource) { const reader = pdfReaderRef.current; reader?.jumpToPage(reader.getCurrentPage() - 1); }
+        else if (activeEpubSource) epubReaderRef.current?.turnPage(-1);
+        else void navigation.turnPage(isVertical ? 1 : -1);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [bookId, chaptered, isVertical, navigation, onAddBookmark, onRemoveBookmark, toggleBookmarkAtCurrent]);
+  }, [bookId, chaptered, isVertical, navigation, onAddBookmark, onRemoveBookmark, toggleBookmarkAtCurrent, activePdfSource, activeEpubSource]);
 
   const closeLookup = useCallback(() => {
     lookupSeq.current += 1;
@@ -504,7 +631,7 @@ export function ReaderPanel({
     setLookup(null);
   }, []);
 
-  const lookUp = (lineIndex: number, text: string, offset: number, anchor: HTMLElement) => {
+  const lookUp = useCallback((lineIndex: number, text: string, offset: number, anchor: HTMLElement) => {
     if (!tools) return;
     const seq = ++lookupSeq.current;
     const query = text.slice(offset, offset + 1);
@@ -520,7 +647,7 @@ export function ReaderPanel({
       logEvent('error', 'lookup', `lookup failed: ${errorValue instanceof Error ? errorValue.message : String(errorValue)}`);
       if (still()) setLookup(current => current && { ...current, state: { status: 'error', query, error: errorValue instanceof Error ? errorValue.message : String(errorValue) } });
     });
-  };
+  }, [tools]);
 
   // Resolve matching token index inside lookup line for in-reader ruby correction.
   const lookupEditHandler = useMemo(() => {
@@ -605,10 +732,29 @@ export function ReaderPanel({
 
   const lineCount = lines.length;
   const themeAttr = prefs.readerTheme !== 'system' ? prefs.readerTheme : undefined;
+  const initialPdfPage = pageForLine(
+    book.pageStarts,
+    book.readingProgress.lineIndex ?? 0,
+    lineCount,
+    Math.max(1, book.pageStarts?.length || 1),
+  );
 
   return (
     <section data-auto-reading={navigation.state} data-reader-theme={themeAttr} className="relative flex h-full min-h-0 flex-1 flex-col transition-colors">
-      {!isVertical && <div className="scroll-edge fixed inset-x-0 top-0 z-10 h-[76px]" aria-hidden />}
+      {!isOriginalActive && <>{!isVertical && <div className="scroll-edge fixed inset-x-0 top-0 z-10 h-[76px]" aria-hidden />}</>}
+
+      {viewMode === 'reflow' && sourceState.bookId === book.bookId && sourceState.status === 'ready' && (
+        <button
+          type="button"
+          data-testid="reader-switch-original-btn"
+          onClick={() => setViewMode('original')}
+          className={`glass fixed right-3 top-3 z-30 h-8 rounded-full px-3 text-xs font-medium text-[var(--label)] transition-opacity duration-200 ${
+            hudVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+          }`}
+        >
+          {t.readerOriginalView}
+        </button>
+      )}
 
       <div ref={scrollerRef} onPointerDown={event => {
           navigation.pause();
@@ -620,7 +766,102 @@ export function ReaderPanel({
         onPointerUp={event => { validTap.current = tapGesture.current.finish(event.timeStamp); }}
         onPointerCancel={() => { tapGesture.current.cancel(); validTap.current = false; }}
         onContextMenu={() => { tapGesture.current.cancel(); validTap.current = false; }}
-        onWheel={navigation.pause} onKeyDown={navigation.pause} onScroll={isVertical ? undefined : handleScroll} onClick={handleCanvasClick} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        onWheel={navigation.pause} onKeyDown={navigation.pause} onScroll={isVertical || isOriginalActive ? undefined : handleScroll} onClick={isOriginalActive || sourceLoading ? undefined : handleCanvasClick}
+        className={activeEpubSource ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'min-h-0 flex-1 overflow-y-auto overscroll-contain'}>
+        {sourceLoading ? (
+          <div className="grid min-h-[60vh] place-items-center px-6 text-center">
+            <p className="text-sm text-[var(--label-2)]">{t.readerLoadingOriginal}</p>
+          </div>
+        ) : activePdfSource ? (
+          <PdfOriginalReader
+            ref={pdfReaderRef}
+            book={book}
+            sourceBlob={activePdfSource.blob}
+            prefs={prefs}
+            rubyType={rubyType}
+            annotationRevision={annotationRevision}
+            tools={tools}
+            annotateText={annotateText}
+            scrollerRef={scrollerRef}
+            initialPage={initialPdfPage}
+            hudVisible={hudVisible}
+            searchQuery={activeSearchText}
+            searchHighlightPage={searchHighlightPage}
+            onPageChange={info => {
+              setPdfMeta({ pageNumber: info.pageNumber, numPages: info.numPages, pageLabel: info.pageLabel });
+              setScrollPercent(info.scrollPercent);
+              setCurrentLine(info.lineIndex);
+              setChapter(chapterOf(info.lineIndex));
+              onUpdateProgress(chapterOf(info.lineIndex), info.lineIndex, info.totalLines);
+            }}
+            onLookup={(text, offset, anchor) => {
+              if (lookup || Date.now() - lookupClosedAt.current < 350) { if (lookup) closeLookup(); return; }
+              lookUp(currentLine, text, offset, anchor);
+            }}
+            onTapCanvas={() => {
+              if (lookup || Date.now() - lookupClosedAt.current < 350) { if (lookup) closeLookup(); return; }
+              if (aaOpen || tocOpen || Date.now() - popoverClosedAt.current < 350) return;
+              setHudVisible(prev => !prev);
+            }}
+            onLoadFailed={() => {
+              setSourceState({ bookId: book.bookId, status: 'error' });
+            }}
+            onSwitchToReflow={() => setViewMode('reflow')}
+            renderPageOverlay={renderPdfPageOverlay}
+            t={t}
+          />
+        ) : activeEpubSource ? (
+          <EpubOriginalReader
+            ref={epubReaderRef}
+            book={book}
+            sourceBlob={activeEpubSource.blob}
+            prefs={prefs}
+            rubyType={rubyType}
+            annotationRevision={annotationRevision}
+            tools={tools}
+            annotateText={annotateText}
+            initialLineIndex={book.readingProgress.lineIndex ?? 0}
+            hudVisible={hudVisible}
+            searchQuery={activeSearchText}
+            onProgressChange={info => {
+              setEpubMeta({ spineIndex: info.spineIndex, spineCount: info.spineCount, ranges: info.ranges });
+              setScrollPercent(info.percent);
+              setCurrentLine(info.lineIndex);
+              setChapter(info.chapterIndex);
+              onUpdateProgress(info.chapterIndex, info.lineIndex, info.totalLines);
+            }}
+            onLookup={(text, offset, anchor) => {
+              if (lookup || Date.now() - lookupClosedAt.current < 350) { if (lookup) closeLookup(); return; }
+              lookUp(currentLine, text, offset, anchor);
+            }}
+            onTapCanvas={() => {
+              if (lookup || Date.now() - lookupClosedAt.current < 350) { if (lookup) closeLookup(); return; }
+              if (aaOpen || tocOpen || Date.now() - popoverClosedAt.current < 350) return;
+              setHudVisible(prev => !prev);
+            }}
+            onToggleHud={() => {
+              if (lookup || Date.now() - lookupClosedAt.current < 350) { if (lookup) closeLookup(); return; }
+              if (aaOpen || tocOpen || Date.now() - popoverClosedAt.current < 350) return;
+              setHudVisible(prev => !prev);
+            }}
+            onKeyCommand={cmd => {
+              if (cmd === 'escape') {
+                if (lookup) closeLookup();
+                else if (tocOpen) setTocOpen(false);
+                else if (aaOpen) setAaOpen(false);
+              } else if (cmd === 'search') { setTocInitialTab('search'); setTocOpen(true); }
+              else if (cmd === 'toc') { setTocInitialTab(chaptered ? 'toc' : 'bookmarks'); setTocOpen(open => !open); }
+              else if (cmd === 'bookmark' && (onAddBookmark || onRemoveBookmark)) { toggleBookmarkAtCurrent(); }
+            }}
+            onLoadFailed={() => {
+              setSourceState({ bookId: book.bookId, status: 'error' });
+            }}
+            onSwitchToReflow={() => setViewMode('reflow')}
+            onSpineRendered={onEpubSpineRendered}
+            renderImageOverlay={renderEpubImageOverlay}
+            t={t}
+          />
+        ) : (
         <article
           ref={articleRef}
           lang="ja"
@@ -645,6 +886,23 @@ export function ReaderPanel({
               {book.author?.trim() ? `${book.author.trim()} · ` : ''}{fill(t.libraryBookLines, { count: lineCount })}
             </p>
           </header>
+
+          {isLegacyFallback && !legacyNoticeDismissed && (
+            <div
+              data-testid="reader-legacy-fallback-notice"
+              className="mb-4 flex items-start justify-between gap-2 rounded-xl bg-[var(--fill-2)] px-3 py-2 font-sans text-xs leading-relaxed text-[var(--label-2)]"
+            >
+              <span>{t.readerLegacyFallbackNotice}</span>
+              <button
+                type="button"
+                aria-label={t.cancel}
+                onClick={() => setLegacyNoticeDismissed(true)}
+                className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold text-[var(--label)] hover:bg-[var(--item-hover)]"
+              >
+                ×
+              </button>
+            </div>
+          )}
 
           {isProcessing && <p className="mb-4 font-sans text-xs text-[var(--label-2)]">{t.annotatingProgress}</p>}
           {failed && (
@@ -682,24 +940,47 @@ export function ReaderPanel({
             </nav>
           )}
         </article>
+        )}
       </div>
 
       {/* Slim progress scrubber docked above capsule while HUD is visible */}
-      {lines.length > 1 && !aaOpen && !tocOpen && !lookup && (
+      {((activePdfSource && pdfMeta.numPages > 1) || (activeEpubSource && epubMeta.spineCount > 1) || (!isOriginalActive && lines.length > 1)) && !aaOpen && !tocOpen && !lookup && (
         <div
           className={`glass fixed bottom-[max(82px,calc(env(safe-area-inset-bottom)+60px))] left-1/2 z-30 flex w-[min(360px,calc(100%-48px))] -translate-x-1/2 items-center gap-2 rounded-full px-3 py-1 transition-opacity duration-200 ${
             hudVisible && !navigation.running ? 'opacity-100' : 'pointer-events-none opacity-0'
           }`}
         >
-          <input
-            type="range"
-            min={0}
-            max={Math.max(1, lines.length - 1)}
-            value={Math.min(Math.max(currentLine, 0), Math.max(1, lines.length - 1))}
-            aria-label={t.readerScrubberLabel}
-            onChange={event => jumpToLine(Number(event.target.value))}
-            className="h-1.5 w-full cursor-pointer accent-[var(--label)]"
-          />
+          {activePdfSource ? (
+            <input
+              type="range"
+              min={1}
+              max={Math.max(1, pdfMeta.numPages)}
+              value={Math.min(Math.max(pdfMeta.pageNumber, 1), Math.max(1, pdfMeta.numPages))}
+              aria-label={t.readerScrubberLabel}
+              onChange={event => pdfReaderRef.current?.jumpToPage(Number(event.target.value))}
+              className="h-1.5 w-full cursor-pointer accent-[var(--label)]"
+            />
+          ) : activeEpubSource ? (
+            <input
+              type="range"
+              min={0}
+              max={Math.max(1, epubMeta.spineCount - 1)}
+              value={Math.min(Math.max(epubMeta.spineIndex, 0), Math.max(1, epubMeta.spineCount - 1))}
+              aria-label={t.readerScrubberLabel}
+              onChange={event => epubReaderRef.current?.jumpToSpine(Number(event.target.value))}
+              className="h-1.5 w-full cursor-pointer accent-[var(--label)]"
+            />
+          ) : (
+            <input
+              type="range"
+              min={0}
+              max={Math.max(1, lines.length - 1)}
+              value={Math.min(Math.max(currentLine, 0), Math.max(1, lines.length - 1))}
+              aria-label={t.readerScrubberLabel}
+              onChange={event => jumpToLine(Number(event.target.value))}
+              className="h-1.5 w-full cursor-pointer accent-[var(--label)]"
+            />
+          )}
         </div>
       )}
 
@@ -734,7 +1015,31 @@ export function ReaderPanel({
           <IconList />
         </GlassButton>
         </div>
-        {chaptered ? (
+        {activePdfSource && pdfMeta.numPages > 0 ? (
+          <button
+            type="button"
+            aria-label={chaptered ? t.readerToc : t.readerTabBookmarks}
+            onClick={() => { setTocInitialTab(chaptered ? 'toc' : 'bookmarks'); setTocOpen(open => !open); }}
+            className="reader-capsule-title rounded-[14px] px-1.5 py-1 text-center transition-colors hover:bg-[var(--item-hover)]"
+          >
+            <b className="block truncate text-[13px]">{book.title}</b>
+            <span className="whitespace-nowrap text-[11px] tabular-nums text-[var(--label-2)]">
+              {fill(t.readerSourcePage, { page: pdfMeta.pageLabel || String(pdfMeta.pageNumber) })} · {pdfMeta.pageNumber}/{pdfMeta.numPages} · {scrollPercent}%
+            </span>
+          </button>
+        ) : activeEpubSource && epubMeta.spineCount > 0 ? (
+          <button
+            type="button"
+            aria-label={chaptered ? t.readerToc : t.readerTabBookmarks}
+            onClick={() => { setTocInitialTab(chaptered ? 'toc' : 'bookmarks'); setTocOpen(open => !open); }}
+            className="reader-capsule-title rounded-[14px] px-1.5 py-1 text-center transition-colors hover:bg-[var(--item-hover)]"
+          >
+            <b className="block truncate text-[13px]">{book.title}{chapters[chapter]?.title ? ` · ${chapters[chapter].title}` : ''}</b>
+            <span className="whitespace-nowrap text-[11px] tabular-nums text-[var(--label-2)]">
+              {fill(t.readerEpubSpineOf, { current: epubMeta.spineIndex + 1, total: epubMeta.spineCount })} · {scrollPercent}%
+            </span>
+          </button>
+        ) : chaptered ? (
           <button
             type="button"
             aria-label={t.readerToc}
@@ -849,15 +1154,61 @@ export function ReaderPanel({
         chapters={chapters}
         current={chapter}
         percent={scrollPercent}
-        onSelect={index => { navigation.pause(); goToChapter(index); }}
+        onSelect={index => {
+          navigation.pause();
+          if (activePdfSource) {
+            const p = pageForLine(book.pageStarts, chapters[index]?.startLine ?? 0, lines.length, Math.max(1, pdfMeta.numPages));
+            setTocOpen(false);
+            pdfReaderRef.current?.jumpToPage(p);
+          } else if (activeEpubSource) {
+            setTocOpen(false);
+            epubReaderRef.current?.jumpToChapter(index);
+          } else {
+            goToChapter(index);
+          }
+        }}
         bookmarks={book.bookmarks}
-        onJumpLine={(lineIndex, match) => { navigation.pause(); jumpToLine(lineIndex, match); }}
+        onJumpLine={(lineIndex, match) => {
+          navigation.pause();
+          if (activePdfSource) {
+            const p = pageForLine(book.pageStarts, lineIndex, lines.length, Math.max(1, pdfMeta.numPages));
+            setTocOpen(false);
+            setSearchHighlightPage(match ? p : null);
+            pdfReaderRef.current?.jumpToPage(p);
+          } else if (activeEpubSource) {
+            setTocOpen(false);
+            epubReaderRef.current?.jumpToLine(lineIndex, match);
+          } else {
+            jumpToLine(lineIndex, match);
+          }
+        }}
         onDeleteBookmark={onRemoveBookmark}
         pageStarts={book.pageStarts}
         pageLabels={book.pageLabels}
+        totalSourcePages={activePdfSource && pdfMeta.numPages > 0 ? pdfMeta.numPages : undefined}
+        onJumpPage={activePdfSource ? (pageNumber => { navigation.pause(); setTocOpen(false); pdfReaderRef.current?.jumpToPage(pageNumber); }) : undefined}
         lineTexts={lineTexts}
+        ocrSearchPages={isOriginalActive && ocrSearchCache?.bookId === book.bookId ? ocrSearchCache.pages : undefined}
+        onJumpOcrPage={pageKey => {
+          navigation.pause();
+          setTocOpen(false);
+          const pdfPage = /^pdf:page:(\d+)$/.exec(pageKey);
+          if (activePdfSource && pdfPage) {
+            const page = Number(pdfPage[1]);
+            setSearchHighlightPage(page);
+            pdfReaderRef.current?.jumpToPage(page);
+          } else if (activeEpubSource) {
+            epubReaderRef.current?.jumpToOcrImage(pageKey);
+          }
+        }}
         initialTab={tocInitialTab}
-        onActiveSearchChange={q => { if (!q) setSearchHighlight(null); }}
+        onActiveSearchChange={q => {
+          setActiveSearchText(q);
+          if (!q) {
+            setSearchHighlight(null);
+            setSearchHighlightPage(null);
+          }
+        }}
         t={t}
       />
 

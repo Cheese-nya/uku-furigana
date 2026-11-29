@@ -13,14 +13,20 @@ export interface ReleaseNote {
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
     version: '1.9.0',
-    date: '2026-11-28',
+    date: '2026-11-29',
     items: {
       'zh-CN': [
+        'PDF 和 EPUB 新增原版视图，保留页面图像和书籍排版，可切换到重排视图。',
+        '扫描页的 OCR 假名使用透明底，横排显示在原字上方，竖排显示在原字右侧。',
+        '修复竖排 EPUB 正文重叠和多级样式表引用，支持按 Escape 关闭查词浮层。',
         '完全离线本地日语 OCR：全平台内置完整 NDLOCR-Lite 模型（iOS / macOS 优先系统 Apple Vision），支持竖排与横排自动判别、XY-Cut 栏序重建及原文振假名自动过滤。',
         '扫描 PDF 与多图成书：扫描版 PDF 与混合版 PDF 自动触发本地识别，支持工作台粘贴截图、拖拽/选择单张或多张图片按自然页序合并成书并保留封面。',
         '导出封面保留：EPUB、PDF 与 Word (.docx) 导出完整保留原书封面，可与逐句翻译对照导出同时生效。',
       ],
       en: [
+        'The new PDF and EPUB original view preserves page images and layout, with an option to switch to reflow.',
+        'OCR furigana uses a transparent background and appears above horizontal text or to the right of vertical text.',
+        'Fixed overlapping text and nested stylesheets in EPUBs. Press Escape to close word lookup.',
         'Offline Local Japanese OCR: Built-in complete NDLOCR-Lite models across platforms (preferring native Apple Vision on iOS/macOS) with vertical/horizontal layout detection, XY-Cut reading order, and source furigana filtering.',
         'Scanned PDF & Multi-Image Import: Automatically OCRs scanned or hybrid PDFs, supports pasting screenshots and dropping images in Workbench, and groups numbered image sets into a book.',
         'Export Cover Preservation: Keeps original book covers across EPUB, PDF, and DOCX exports alongside bilingual line-by-line translations.',

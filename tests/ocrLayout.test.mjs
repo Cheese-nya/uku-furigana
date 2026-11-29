@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { loadTypescript } from './loadTypescript.mjs';
 
 const {
+  deduplicateOcrLines,
   detectPageWritingMode,
   filterRubyBoxes,
   orderReadingBoxes,
@@ -103,4 +104,34 @@ test('reconstructOcrDocument merges lines, detects chapters, strips running head
   ]);
   assert.equal(doc.warnings.some(w => w.code === 'running-heads-removed' && w.count === 3), true);
   assert.equal(doc.warnings.some(w => w.code === 'ocr-recognized'), true);
+});
+
+
+test('deduplicateOcrLines keeps the whole line and drops overlapping partial detections', () => {
+  const full = { x: 10, y: 10, width: 170, height: 18, text: '吾輩は猫である', confidence: 0.94, vertical: false };
+  const partial = { ...full, x: 14, y: 12, width: 100, text: '吾輩 は猫', confidence: 0.97 };
+  const next = { ...full, y: 32, text: '名前はまだ無い' };
+  assert.deepEqual(deduplicateOcrLines([partial, full, next]), [full, next]);
+});
+
+test('OCR glyph edges follow the printed gap in horizontal and vertical scans', () => {
+  const { withOcrGlyphLayout } = loadTypescript('../app/utils/ocrGlyphLayout.ts');
+  for (const vertical of [false, true]) {
+    const width = vertical ? 16 : 60;
+    const height = vertical ? 60 : 16;
+    const pixels = new Uint8ClampedArray(width * height * 4).fill(255);
+    for (let along = 5; along < 54; along++) {
+      if (along >= 25 && along < 29) continue;
+      for (let across = 4; across < 12; across++) {
+        const offset = vertical ? (along * width + across) * 4 : (across * width + along) * 4;
+        pixels.fill(0, offset, offset + 3);
+      }
+    }
+    const box = { x: 0, y: 0, width, height, text: '漢字', vertical };
+    const result = withOcrGlyphLayout({ pageWidth: width, pageHeight: height, boxes: [box] }, { width, height, data: pixels });
+    const edges = result.boxes[0].glyphEdges;
+    assert.equal(edges.length, 3);
+    assert.ok(edges[0] > 0 && edges[2] < 1);
+    assert.ok(edges[1] >= 25 / 60 && edges[1] < 29 / 60);
+  }
 });

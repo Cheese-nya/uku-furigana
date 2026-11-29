@@ -17,7 +17,7 @@ export const DISTRIBUTION: Distribution =
     ? process.env.NEXT_PUBLIC_DISTRIBUTION
     : 'website';
 
-export function getPlatform(target: PlatformWindow | undefined = typeof window === 'undefined' ? undefined : (window as unknown as PlatformWindow)): Platform {
+export function getPlatform(target: PlatformWindow | undefined = globalThis.window as PlatformWindow | undefined): Platform {
   if (!target) return 'web';
   if (target.AndroidBridge) return 'android';
   // desktop_runner opens the page as /?desktop=1; window.pywebview itself can appear a moment after load.

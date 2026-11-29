@@ -1,3 +1,19 @@
+# 🎏 浮く Uku Furigana V1.9.0-rc.2 发布说明 (Release Notes)
+
+## 改进与修复
+
+- PDF 和 EPUB 原版阅读保留页面图像和书籍排版，可切换到重排视图。
+- 扫描页经过本地 OCR 后，假名以透明底叠加在原页上。横排读音在原字上方，竖排读音在原字右侧。
+- 修复竖排 EPUB 注音造成的正文重叠，支持按 Escape 关闭查词浮层，并恢复 EPUB 内嵌样式表的多级引用。
+
+## English
+
+- The original PDF and EPUB reader preserves page images and book layout and offers a reflowed view.
+- After local OCR, furigana appears on a transparent overlay above horizontal text and to the right of vertical text.
+- Fixed overlapping base text under ruby in vertical EPUBs, enabled Escape to close word lookup, and restored nested EPUB stylesheet imports.
+
+---
+
 # 🎏 浮く Uku Furigana V1.9.0-rc.1 发布说明 (Release Notes)
 
 > **版本标签 (Tag)**: `v1.9.0-rc.1`

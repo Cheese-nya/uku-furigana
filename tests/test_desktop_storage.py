@@ -1,10 +1,17 @@
+from http.server import ThreadingHTTPServer
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from unittest.mock import patch
+import urllib.error
+import urllib.parse
+import urllib.request
 
 # Storage does not require a GUI; isolate the launcher from pywebview here.
 sys.modules.setdefault('webview', types.ModuleType('webview'))
@@ -135,6 +142,265 @@ class DefaultDataDirTest(unittest.TestCase):
             (Path(directory) / 'FuriganaDubbingStudio').mkdir()
             self.assertEqual(launcher.default_data_dir(directory), Path(directory) / 'UkuFurigana')
             self.assertTrue((Path(directory) / 'FuriganaDubbingStudio').exists())
+
+
+def _start_test_server(web_dir, data_dir):
+    servers = []
+    def factory(address, handler):
+        server = ThreadingHTTPServer(address, handler)
+        servers.append(server)
+        return server
+    ready = threading.Event()
+    patcher = patch.object(launcher, 'ThreadingHTTPServer', side_effect=factory)
+    patcher.start()
+    thread = threading.Thread(
+        target=launcher.start_http_server,
+        args=(web_dir, 0, ready, None),
+        kwargs={'data_dir': data_dir},
+        daemon=True,
+    )
+    thread.start()
+    if not ready.wait(timeout=3):
+        patcher.stop()
+        raise RuntimeError('Test HTTP server did not start')
+    return servers[0], thread, patcher
+
+
+def _http_request(url, method='GET', data=None, headers=None):
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as err:
+        try:
+            return err.code, dict(err.headers.items()), err.read()
+        finally:
+            err.close()
+
+
+class DesktopBookSourceStorageTest(unittest.TestCase):
+    def test_binary_source_round_trip_restart_persistence_and_delete(self):
+        with tempfile.TemporaryDirectory() as web_dir, tempfile.TemporaryDirectory() as data_dir:
+            payload = b'%PDF-1.7\n\x00\x01\x02\xff' * 12000  # > 64KB chunk boundary
+            server, thread, patcher = _start_test_server(web_dir, data_dir)
+            try:
+                base = f'http://127.0.0.1:{server.server_port}'
+                book_url = f"{base}/api/book-source/{urllib.parse.quote('book:uuid-1', safe='')}"
+                status, headers, body = _http_request(
+                    book_url,
+                    method='PUT',
+                    data=payload,
+                    headers={
+                        'Content-Type': 'application/pdf',
+                        'Content-Length': str(len(payload)),
+                        'X-Book-Format': 'pdf',
+                        'X-File-Name': urllib.parse.quote('銀河鉄道の夜.pdf', safe=''),
+                    },
+                )
+                self.assertEqual(status, 200)
+                self.assertIsNone(headers.get('Access-Control-Allow-Origin'))
+                meta = json.loads(body.decode('utf-8'))
+                self.assertEqual(meta['bookId'], 'book:uuid-1')
+                self.assertEqual(meta['format'], 'pdf')
+                self.assertEqual(meta['fileName'], '銀河鉄道の夜.pdf')
+                self.assertEqual(meta['byteLength'], len(payload))
+
+                # Ensure no leftover .tmp files
+                sources_dir = Path(data_dir) / 'sources'
+                self.assertEqual(list(sources_dir.glob('*.tmp')), [])
+
+                status, _, meta_body = _http_request(f'{book_url}/meta', method='GET')
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(meta_body.decode('utf-8'))['fileName'], '銀河鉄道の夜.pdf')
+
+                status, head_headers, head_body = _http_request(book_url, method='HEAD')
+                self.assertEqual(status, 200)
+                self.assertEqual(head_body, b'')
+                self.assertEqual(head_headers.get('X-Book-Format'), 'pdf')
+                self.assertEqual(urllib.parse.unquote(head_headers.get('X-File-Name', '')), '銀河鉄道の夜.pdf')
+                self.assertEqual(head_headers.get('Cache-Control'), 'no-store')
+                self.assertIsNone(head_headers.get('Access-Control-Allow-Origin'))
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+                patcher.stop()
+
+            # Restart on a fresh ephemeral port and verify binary survives
+            server2, thread2, patcher2 = _start_test_server(web_dir, data_dir)
+            try:
+                base2 = f'http://127.0.0.1:{server2.server_port}'
+                book_url2 = f"{base2}/api/book-source/{urllib.parse.quote('book:uuid-1', safe='')}"
+                status, get_headers, get_body = _http_request(book_url2, method='GET')
+                self.assertEqual(status, 200)
+                self.assertEqual(get_body, payload)
+                self.assertEqual(get_headers.get('X-Book-Byte-Length'), str(len(payload)))
+                self.assertIsNone(get_headers.get('Access-Control-Allow-Origin'))
+
+                # Corrupt .meta.json returns 404 safely
+                meta_files = list((Path(data_dir) / 'sources').glob('*.meta.json'))
+                self.assertEqual(len(meta_files), 1)
+                orig_meta = meta_files[0].read_bytes()
+                meta_files[0].write_text('{corrupt', encoding='utf-8')
+                status, _, _ = _http_request(book_url2, method='GET')
+                self.assertEqual(status, 404)
+                meta_files[0].write_bytes(orig_meta)
+
+                # Idempotent DELETE
+                status, _, _ = _http_request(book_url2, method='DELETE')
+                self.assertEqual(status, 200)
+                status, _, _ = _http_request(book_url2, method='DELETE')
+                self.assertEqual(status, 200)
+                status, _, _ = _http_request(book_url2, method='GET')
+                self.assertEqual(status, 404)
+            finally:
+                server2.shutdown()
+                server2.server_close()
+                thread2.join(timeout=3)
+                patcher2.stop()
+
+    def test_book_source_rejects_traversal_bad_headers_and_unconfigured_storage(self):
+        with tempfile.TemporaryDirectory() as web_dir, tempfile.TemporaryDirectory() as data_dir:
+            server, thread, patcher = _start_test_server(web_dir, data_dir)
+            try:
+                base = f'http://127.0.0.1:{server.server_port}'
+                for bad_seg in ('..', '..%2fsecret', '%2e%2e', 'foo%2fbar', 'foo%5cbar', 'a%00b'):
+                    status, headers, _ = _http_request(f'{base}/api/book-source/{bad_seg}', method='GET')
+                    self.assertEqual(status, 400, f'expected 400 for {bad_seg}')
+                    self.assertIsNone(headers.get('Access-Control-Allow-Origin'))
+
+                status, _, _ = _http_request(
+                    f'{base}/api/book-source/book:badfmt',
+                    method='PUT',
+                    data=b'abc',
+                    headers={'Content-Length': '3', 'X-Book-Format': 'txt'},
+                )
+                self.assertEqual(status, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+                patcher.stop()
+
+            # data_dir=None returns 503
+            server_unconf, thread_unconf, patcher_unconf = _start_test_server(web_dir, None)
+            try:
+                base = f'http://127.0.0.1:{server_unconf.server_port}'
+                status, _, _ = _http_request(f'{base}/api/book-source/book:1', method='GET')
+                self.assertEqual(status, 503)
+            finally:
+                server_unconf.shutdown()
+                server_unconf.server_close()
+                thread_unconf.join(timeout=3)
+                patcher_unconf.stop()
+
+
+class DesktopOcrCacheStorageTest(unittest.TestCase):
+    def test_ocr_cache_single_batch_corrupt_skip_security_and_delete(self):
+        with tempfile.TemporaryDirectory() as web_dir, tempfile.TemporaryDirectory() as data_dir:
+            server, thread, patcher = _start_test_server(web_dir, data_dir)
+            try:
+                base = f'http://127.0.0.1:{server.server_port}'
+                url = f"{base}/api/ocr-cache/{urllib.parse.quote('book:ocr-1', safe='')}"
+                url_other = f"{base}/api/ocr-cache/{urllib.parse.quote('book:ocr-2', safe='')}"
+
+                page1 = {
+                    'pageIndex': 0,
+                    'pageWidth': 800,
+                    'pageHeight': 1200,
+                    'engineUsed': 'ndlocr-lite',
+                    'elapsedMs': 14,
+                    'warnings': [],
+                    'boxes': [{'x': 10, 'y': 20, 'width': 30, 'height': 40, 'text': '一頁目', 'confidence': 0.95, 'role': 'main', 'vertical': True}],
+                }
+                epub_page = {
+                    'pageIndex': 0,
+                    'pageWidth': 600,
+                    'pageHeight': 900,
+                    'engineUsed': 'apple-vision',
+                    'elapsedMs': 9,
+                    'warnings': [],
+                    'boxes': [{'x': 5, 'y': 10, 'width': 100, 'height': 24, 'text': '挿絵', 'confidence': 0.9, 'role': 'caption', 'vertical': False}],
+                }
+
+                payload = json.dumps({
+                    'entries': [
+                        {'pageKey': 'pdf:page:1', 'pageResult': page1},
+                        {'pageKey': 'epub:OEBPS/page01.xhtml#img-0', 'pageResult': epub_page},
+                    ],
+                }).encode('utf-8')
+                status, headers, _ = _http_request(
+                    url,
+                    method='PUT',
+                    data=payload,
+                    headers={'Content-Type': 'application/json', 'Content-Length': str(len(payload))},
+                )
+                self.assertEqual(status, 200)
+                self.assertIsNone(headers.get('Access-Control-Allow-Origin'))
+
+                other_payload = json.dumps({
+                    'entries': [{'pageKey': 'pdf:page:1', 'pageResult': page1}],
+                }).encode('utf-8')
+                status, _, _ = _http_request(
+                    url_other,
+                    method='PUT',
+                    data=other_payload,
+                    headers={'Content-Type': 'application/json', 'Content-Length': str(len(other_payload))},
+                )
+                self.assertEqual(status, 200)
+
+                # Single page query with encoded #, /, :
+                q_url = f"{url}?pageKey={urllib.parse.quote('epub:OEBPS/page01.xhtml#img-0', safe='')}"
+                status, _, body = _http_request(q_url, method='GET')
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body.decode('utf-8'))['pageResult'], epub_page)
+
+                # Missing single page
+                status, _, _ = _http_request(f'{url}?pageKey=pdf:page:99', method='GET')
+                self.assertEqual(status, 404)
+
+                # Corrupt one cached page file on disk -> batch GET skips it gracefully
+                book1_dir = Path(data_dir) / 'ocr-cache' / launcher._safe_storage_name('book:ocr-1')
+                self.assertTrue(book1_dir.is_dir())
+                corrupt_target = next(book1_dir.glob('*.json'))
+                corrupt_target.with_name('corrupt_extra.json').write_text('{bad json', encoding='utf-8')
+                status, _, all_body = _http_request(url, method='GET')
+                self.assertEqual(status, 200)
+                pages = json.loads(all_body.decode('utf-8'))['pages']
+                self.assertEqual(set(pages.keys()), {'pdf:page:1', 'epub:OEBPS/page01.xhtml#img-0'})
+
+                # Security rejections
+                for bad_key in ('../etc/passwd', 'a\\b', '__proto__', ''):
+                    status, _, _ = _http_request(
+                        f"{url}?pageKey={urllib.parse.quote(bad_key, safe='')}",
+                        method='GET',
+                    )
+                    self.assertEqual(status, 400, f'expected 400 for pageKey={bad_key!r}')
+
+                bad_put = json.dumps({'entries': [{'pageKey': '../evil', 'pageResult': page1}]}).encode('utf-8')
+                status, _, _ = _http_request(
+                    url,
+                    method='PUT',
+                    data=bad_put,
+                    headers={'Content-Type': 'application/json', 'Content-Length': str(len(bad_put))},
+                )
+                self.assertEqual(status, 400)
+
+                # Delete book:ocr-1 while keeping book:ocr-2
+                status, _, _ = _http_request(url, method='DELETE')
+                self.assertEqual(status, 200)
+                status, _, empty_body = _http_request(url, method='GET')
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(empty_body.decode('utf-8'))['pages'], {})
+                status, _, other_body = _http_request(url_other, method='GET')
+                self.assertEqual(status, 200)
+                self.assertEqual(list(json.loads(other_body.decode('utf-8'))['pages'].keys()), ['pdf:page:1'])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+                patcher.stop()
+
 
 if __name__ == '__main__':
     unittest.main()
