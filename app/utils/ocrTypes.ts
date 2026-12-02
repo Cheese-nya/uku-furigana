@@ -1,5 +1,15 @@
 export type OcrEnginePreference = 'auto' | 'ndlocr-lite' | 'apple-vision';
 export type OcrEngineUsed = 'ndlocr-lite' | 'apple-vision';
+export type OcrBackendKind = 'webgpu' | 'wasm-mt' | 'wasm-st' | 'apple-vision';
+
+export interface OcrFigureBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  confidence: number;
+  className?: string;
+}
 
 export type OcrLineRole =
   | 'main'
@@ -31,6 +41,7 @@ export interface OcrPageResult {
   pageWidth: number;
   pageHeight: number;
   boxes: OcrRawBox[];
+  figures?: OcrFigureBox[];
   engineUsed: OcrEngineUsed;
   elapsedMs: number;
   warnings: string[];

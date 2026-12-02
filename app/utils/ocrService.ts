@@ -7,14 +7,18 @@ import type { OcrEngineUsed, OcrPageResult, OcrProgress, OcrRawBox } from './ocr
 let ocrClientModulePromise: Promise<typeof import('./ocrClient')> | null = null;
 let loadedOcrClientModule: typeof import('./ocrClient') | null = null;
 
-async function getLazyOcrWorkerClient() {
+async function getLazyOcrClientModule() {
   if (!ocrClientModulePromise) {
     ocrClientModulePromise = import('./ocrClient').then(mod => {
       loadedOcrClientModule = mod;
       return mod;
     });
   }
-  const mod = await ocrClientModulePromise;
+  return ocrClientModulePromise;
+}
+
+async function getLazyOcrWorkerClient() {
+  const mod = await getLazyOcrClientModule();
   return mod.getOcrWorkerClient();
 }
 
@@ -99,6 +103,8 @@ function canvasToBlob(canvas: HTMLCanvasElement, mime: string, quality: number):
   });
 }
 
+const APPLE_VISION_JPEG_QUALITY = 0.92;
+
 async function recognizeCanvasWithAppleVision(
   canvas: HTMLCanvasElement,
   signal?: AbortSignal,
@@ -107,13 +113,13 @@ async function recognizeCanvasWithAppleVision(
   const start = performance.now();
   const iosBridge = getIosOcrBridge();
   if (iosBridge) {
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const dataUrl = canvas.toDataURL('image/jpeg', APPLE_VISION_JPEG_QUALITY);
     const response = await iosBridge.recognize(dataUrl);
     throwIfAborted(signal);
     return toVisionPageResult(response, Math.round(performance.now() - start));
   }
 
-  const blob = await canvasToBlob(canvas, 'image/jpeg', 0.9);
+  const blob = await canvasToBlob(canvas, 'image/jpeg', APPLE_VISION_JPEG_QUALITY);
   if (!blob) throw new Error('Failed to encode image for Apple Vision');
   throwIfAborted(signal);
   const res = await fetch('/api/native-ocr', {
@@ -130,6 +136,14 @@ async function recognizeCanvasWithAppleVision(
     throw new Error(payload.error || 'macOS Apple Vision failed');
   }
   return toVisionPageResult(payload, Math.round(performance.now() - start));
+}
+
+function readCanvasRgba(canvas: HTMLCanvasElement): { rgba: Uint8ClampedArray; width: number; height: number } {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas 2D context unavailable for OCR');
+  const { width, height } = canvas;
+  const imageData = ctx.getImageData(0, 0, width, height);
+  return { rgba: imageData.data, width, height };
 }
 
 export interface RecognizeCanvasOptions {
@@ -171,16 +185,151 @@ export async function recognizeCanvas(
     }
   }
 
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas 2D context unavailable for OCR');
-  const { width, height } = canvas;
-  const imageData = ctx.getImageData(0, 0, width, height);
+  const { rgba, width, height } = readCanvasRgba(canvas);
   const client = await getLazyOcrWorkerClient();
-  return client.recognizeRgba(imageData.data, width, height, {
+  return client.recognizeRgba(rgba, width, height, {
     filterRuby,
     signal: options.signal,
     onProgress: options.onProgress,
+    transfer: true,
   });
+}
+
+export interface RecognizePagesItem {
+  pageIndex: number;
+  canvas: HTMLCanvasElement;
+}
+
+export interface RecognizePagesOptions {
+  signal?: AbortSignal;
+  filterRuby?: boolean;
+  engine?: 'auto' | OcrEngineUsed;
+  chunkSize?: number;
+  onPageDone?: (pageIndex: number, result: OcrPageResult) => void;
+  onProgress?: (progress: { completed: number; total: number }) => void;
+}
+
+/**
+ * Batch local OCR entrypoint for multi-page PDF / multi-image imports.
+ * - Apple Vision: 2-way bounded concurrency (with automatic fallback to NDLOCR-Lite when `engine === 'auto'`).
+ * - NDLOCR-Lite: chunked stage-batched execution (`RECOGNIZE_BATCH`) with zero-copy ImageData transfers.
+ */
+export async function recognizePagesWithService(
+  items: readonly RecognizePagesItem[],
+  options: RecognizePagesOptions = {},
+): Promise<OcrPageResult[]> {
+  throwIfAborted(options.signal);
+  if (items.length === 0) return [];
+
+  const settings = loadOcrSettings();
+  const enginePref = options.engine ?? settings.engine;
+  const filterRuby = options.filterRuby ?? settings.filterRuby;
+  const total = items.length;
+  const results = new Array<OcrPageResult | undefined>(total);
+  let completed = 0;
+
+  const recordDone = (slot: number, pageIndex: number, res: OcrPageResult) => {
+    const withIndex: OcrPageResult = { ...res, pageIndex };
+    results[slot] = withIndex;
+    completed += 1;
+    options.onPageDone?.(pageIndex, withIndex);
+    options.onProgress?.({ completed, total });
+  };
+
+  const runNdlocrSlots = async (slots: number[]) => {
+    if (slots.length === 0) return;
+    const mod = await getLazyOcrClientModule();
+    const client = mod.getOcrWorkerClient();
+    const defaultChunkSize = mod.detectLowMemory() ? 6 : 8;
+    const chunkSize = Math.max(1, Math.floor(options.chunkSize ?? defaultChunkSize));
+
+    for (let offset = 0; offset < slots.length; offset += chunkSize) {
+      throwIfAborted(options.signal);
+      const chunkSlots = slots.slice(offset, offset + chunkSize);
+      const batchInputs = chunkSlots.map(slot => {
+        const item = items[slot];
+        const { rgba, width, height } = readCanvasRgba(item.canvas);
+        return {
+          pageIndex: item.pageIndex,
+          rgba,
+          width,
+          height,
+        };
+      });
+
+      const batchResults = await client.recognizeBatchRgba(batchInputs, {
+        filterRuby,
+        signal: options.signal,
+        transfer: true,
+      });
+
+      for (let i = 0; i < chunkSlots.length; i += 1) {
+        const slot = chunkSlots[i];
+        const item = items[slot];
+        const res = batchResults[i];
+        if (res) {
+          recordDone(slot, item.pageIndex, res);
+        }
+      }
+    }
+  };
+
+  const tryVision = enginePref === 'apple-vision' || (enginePref === 'auto' && await isAppleVisionAvailable());
+  if (tryVision) {
+    let cursor = 0;
+    let visionFallbackActive = false;
+    let loggedFallback = false;
+    const concurrency = Math.min(2, total);
+
+    const runVisionWorker = async () => {
+      for (;;) {
+        throwIfAborted(options.signal);
+        if (visionFallbackActive) return;
+        const slot = cursor;
+        if (slot >= total) return;
+        cursor += 1;
+
+        const item = items[slot];
+        try {
+          const visionResult = await recognizeCanvasWithAppleVision(item.canvas, options.signal);
+          recordDone(slot, item.pageIndex, visionResult);
+        } catch (error) {
+          if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+            throw error;
+          }
+          if (enginePref === 'apple-vision') {
+            throw error;
+          }
+          visionFallbackActive = true;
+          if (!loggedFallback) {
+            loggedFallback = true;
+            logEvent(
+              'warn',
+              'ocr',
+              `Apple Vision batch fallback to NDLOCR-Lite: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+          return;
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => runVisionWorker()));
+
+    if (visionFallbackActive) {
+      const remainingSlots: number[] = [];
+      for (let slot = 0; slot < total; slot += 1) {
+        if (!results[slot]) remainingSlots.push(slot);
+      }
+      await runNdlocrSlots(remainingSlots);
+    }
+
+    return results as OcrPageResult[];
+  }
+
+  const allSlots = Array.from({ length: total }, (_, idx) => idx);
+  await runNdlocrSlots(allSlots);
+  return results as OcrPageResult[];
 }
 
 export function releaseOcrResources(): void {

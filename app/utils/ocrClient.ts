@@ -1,11 +1,39 @@
-import type { OcrWorkerRequest, OcrWorkerResponse } from '../workers/ocrProtocol';
+import type {
+  OcrWorkerBackendKind,
+  OcrWorkerBatchPagePayload,
+  OcrWorkerRequest,
+  OcrWorkerResponse,
+} from '../workers/ocrProtocol';
 import type { OcrPageResult, OcrProgress } from './ocrTypes';
 
-interface PendingTask {
-  resolve: (result: OcrPageResult) => void;
-  reject: (error: unknown) => void;
+type PendingTask =
+  | {
+      kind: 'single';
+      resolve: (result: OcrPageResult) => void;
+      reject: (error: unknown) => void;
+      onProgress?: (progress: OcrProgress) => void;
+      cleanup: () => void;
+    }
+  | {
+      kind: 'batch';
+      resolve: (results: OcrPageResult[]) => void;
+      reject: (error: unknown) => void;
+      onProgress?: (progress: OcrProgress) => void;
+      cleanup: () => void;
+    };
+
+export interface OcrRecognizeRgbaOptions {
+  filterRuby?: boolean;
+  signal?: AbortSignal;
+  transfer?: boolean;
   onProgress?: (progress: OcrProgress) => void;
-  cleanup: () => void;
+}
+
+export interface OcrBatchPageInput {
+  pageIndex: number;
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
 }
 
 function resolveVendorUrl(subpath: string): string {
@@ -15,23 +43,54 @@ function resolveVendorUrl(subpath: string): string {
   return `./vendor/${subpath}/`;
 }
 
-function detectLowMemory(): boolean {
+export function detectLowMemory(): boolean {
   if (typeof navigator === 'undefined') return true;
   const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
-  if (typeof mem === 'number' && mem < 8) return true;
+  if (typeof mem === 'number' && mem < 6) return true;
   const ua = navigator.userAgent || '';
   return /Android|iPhone|iPad|iPod|HarmonyOS|Mobile/i.test(ua);
+}
+
+function toTransferableBuffer(rgba: Uint8ClampedArray, transfer?: boolean): ArrayBuffer {
+  if (
+    transfer &&
+    rgba.buffer instanceof ArrayBuffer &&
+    rgba.byteOffset === 0 &&
+    rgba.byteLength === rgba.buffer.byteLength
+  ) {
+    return rgba.buffer;
+  }
+  return rgba.slice().buffer;
 }
 
 /**
  * Lazy-started singleton client for the NDLOCR-Lite Web Worker. Spawns nothing until the first
  * OCR call so users who never import images or scanned PDFs pay zero memory/startup cost.
+ *
+ * When running on a non-low-memory desktop in single-threaded WASM mode (`wasm-st`), lazily
+ * pairs with a second worker for multi-page batches (`>= 4` pages) to double throughput.
  */
 export class OcrWorkerClient {
   private worker: Worker | null = null;
   private readyPromise: Promise<void> | null = null;
   private tasks = new Map<number, PendingTask>();
   private sequence = 0;
+  private backend: OcrWorkerBackendKind | null = null;
+  private numThreads = 1;
+  private readonly allowSecondaryPool: boolean;
+  private secondaryClient: OcrWorkerClient | null = null;
+
+  constructor(options: { allowSecondaryPool?: boolean } = {}) {
+    this.allowSecondaryPool = options.allowSecondaryPool ?? true;
+  }
+
+  getBackend(): OcrWorkerBackendKind | null {
+    return this.backend;
+  }
+
+  getNumThreads(): number {
+    return this.numThreads;
+  }
 
   private ensureWorker(): Promise<void> {
     if (this.readyPromise) return this.readyPromise;
@@ -46,10 +105,14 @@ export class OcrWorkerClient {
           if (msg.type === 'READY') {
             if (!settled) {
               settled = true;
-              if (msg.status === 'ready') resolve();
-              else {
-                this.resetWorker(new Error(msg.error || 'OCR worker initialization failed'));
-                reject(new Error(msg.error || 'OCR worker initialization failed'));
+              if (msg.status === 'ready') {
+                this.backend = msg.backend ?? 'wasm-st';
+                this.numThreads = msg.numThreads ?? 1;
+                resolve();
+              } else {
+                const err = new Error(msg.error || 'OCR worker initialization failed');
+                this.resetWorker(err);
+                reject(err);
               }
             }
             return;
@@ -64,8 +127,15 @@ export class OcrWorkerClient {
           }
           this.tasks.delete(msg.taskId);
           task.cleanup();
-          if (msg.type === 'RESULT') task.resolve(msg.result);
-          else if (msg.type === 'ERROR') task.reject(new Error(msg.error));
+          if (msg.type === 'RESULT' && task.kind === 'single') {
+            task.resolve(msg.result);
+          } else if (msg.type === 'BATCH_RESULT' && task.kind === 'batch') {
+            task.resolve(msg.results);
+          } else if (msg.type === 'ERROR') {
+            task.reject(new Error(msg.error));
+          } else {
+            task.reject(new Error(`Unexpected OCR worker response: ${msg.type}`));
+          }
         };
 
         worker.onerror = event => {
@@ -106,6 +176,8 @@ export class OcrWorkerClient {
     this.worker?.terminate();
     this.worker = null;
     this.readyPromise = null;
+    this.backend = null;
+    this.numThreads = 1;
     for (const task of this.tasks.values()) {
       task.cleanup();
       task.reject(error);
@@ -117,7 +189,7 @@ export class OcrWorkerClient {
     rgba: Uint8ClampedArray,
     width: number,
     height: number,
-    options: { filterRuby?: boolean; signal?: AbortSignal; onProgress?: (progress: OcrProgress) => void } = {},
+    options: OcrRecognizeRgbaOptions = {},
   ): Promise<OcrPageResult> {
     if (options.signal?.aborted) {
       throw new DOMException('OCR aborted', 'AbortError');
@@ -130,8 +202,7 @@ export class OcrWorkerClient {
     if (!worker) throw new Error('OCR worker unavailable');
 
     const taskId = ++this.sequence;
-    // Copy into an independent ArrayBuffer so Transferable transfer never detaches caller's backing store if shared.
-    const bufferCopy = rgba.slice().buffer;
+    const buffer = toTransferableBuffer(rgba, options.transfer);
 
     return new Promise<OcrPageResult>((resolve, reject) => {
       const onAbort = () => {
@@ -143,6 +214,7 @@ export class OcrWorkerClient {
       const cleanup = () => options.signal?.removeEventListener('abort', onAbort);
 
       this.tasks.set(taskId, {
+        kind: 'single',
         resolve,
         reject,
         onProgress: options.onProgress,
@@ -153,20 +225,146 @@ export class OcrWorkerClient {
       const req: OcrWorkerRequest = {
         type: 'RECOGNIZE',
         taskId,
-        rgbaBuffer: bufferCopy,
+        rgbaBuffer: buffer,
         width,
         height,
         filterRuby: options.filterRuby ?? true,
       };
-      worker.postMessage(req, [bufferCopy]);
+      worker.postMessage(req, [buffer]);
     });
+  }
+
+  private async recognizeBatchOnSelf(
+    pages: readonly OcrBatchPageInput[],
+    options: OcrRecognizeRgbaOptions = {},
+  ): Promise<OcrPageResult[]> {
+    if (pages.length === 0) return [];
+    if (options.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
+    await this.ensureWorker();
+    if (options.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
+    const worker = this.worker;
+    if (!worker) throw new Error('OCR worker unavailable');
+
+    const taskId = ++this.sequence;
+    const payloadPages: OcrWorkerBatchPagePayload[] = [];
+    const transferables: ArrayBuffer[] = [];
+    for (const page of pages) {
+      const rgbaBuffer = toTransferableBuffer(page.rgba, options.transfer);
+      payloadPages.push({
+        pageIndex: page.pageIndex,
+        rgbaBuffer,
+        width: page.width,
+        height: page.height,
+      });
+      transferables.push(rgbaBuffer);
+    }
+
+    return new Promise<OcrPageResult[]>((resolve, reject) => {
+      const onAbort = () => {
+        this.tasks.delete(taskId);
+        this.worker?.postMessage({ type: 'CANCEL', taskId } satisfies OcrWorkerRequest);
+        cleanup();
+        reject(new DOMException('OCR aborted', 'AbortError'));
+      };
+      const cleanup = () => options.signal?.removeEventListener('abort', onAbort);
+
+      this.tasks.set(taskId, {
+        kind: 'batch',
+        resolve,
+        reject,
+        onProgress: options.onProgress,
+        cleanup,
+      });
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const req: OcrWorkerRequest = {
+        type: 'RECOGNIZE_BATCH',
+        taskId,
+        pages: payloadPages,
+        filterRuby: options.filterRuby ?? true,
+      };
+      worker.postMessage(req, transferables);
+    });
+  }
+
+  async recognizeBatchRgba(
+    pages: readonly OcrBatchPageInput[],
+    options: OcrRecognizeRgbaOptions = {},
+  ): Promise<OcrPageResult[]> {
+    if (pages.length === 0) return [];
+    if (options.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
+    await this.ensureWorker();
+    if (options.signal?.aborted) {
+      throw new DOMException('OCR aborted', 'AbortError');
+    }
+
+    const useTwoWorkers =
+      this.allowSecondaryPool &&
+      !detectLowMemory() &&
+      this.backend === 'wasm-st' &&
+      this.numThreads <= 1 &&
+      pages.length >= 4;
+
+    if (!useTwoWorkers) {
+      return this.recognizeBatchOnSelf(pages, options);
+    }
+
+    const secondary = (this.secondaryClient ??= new OcrWorkerClient({ allowSecondaryPool: false }));
+    const mid = Math.ceil(pages.length / 2);
+    const firstHalf = pages.slice(0, mid);
+    const secondHalf = pages.slice(mid);
+
+    let progressA: OcrProgress | null = null;
+    let progressB: OcrProgress | null = null;
+    const emitCombinedProgress = () => {
+      if (!options.onProgress) return;
+      const stage: OcrProgress['stage'] =
+        progressA?.stage === 'recognize' || progressB?.stage === 'recognize' ? 'recognize' : 'detect';
+      const current = (progressA?.current ?? 0) + (progressB?.current ?? 0);
+      const totalA = progressA?.total;
+      const totalB = progressB?.total;
+      const total = totalA !== undefined || totalB !== undefined ? (totalA ?? 0) + (totalB ?? 0) : undefined;
+      options.onProgress({ stage, current, total });
+    };
+
+    const [resultsA, resultsB] = await Promise.all([
+      this.recognizeBatchOnSelf(firstHalf, {
+        ...options,
+        onProgress: options.onProgress
+          ? p => {
+              progressA = p;
+              emitCombinedProgress();
+            }
+          : undefined,
+      }),
+      secondary.recognizeBatchOnSelf(secondHalf, {
+        ...options,
+        onProgress: options.onProgress
+          ? p => {
+              progressB = p;
+              emitCombinedProgress();
+            }
+          : undefined,
+      }),
+    ]);
+
+    return [...resultsA, ...resultsB];
   }
 
   release(): void {
     this.worker?.postMessage({ type: 'RELEASE' } satisfies OcrWorkerRequest);
+    this.secondaryClient?.release();
   }
 
   dispose(): void {
+    this.secondaryClient?.dispose();
+    this.secondaryClient = null;
     this.resetWorker(new DOMException('OCR client disposed', 'AbortError'));
   }
 }

@@ -45,10 +45,18 @@ const ortDist = join(root, 'node_modules', 'onnxruntime-web', 'dist');
 const ortTarget = join(root, 'public', 'vendor', 'ort');
 rmSync(ortTarget, { recursive: true, force: true });
 mkdirSync(ortTarget, { recursive: true });
-for (const file of ['ort-wasm-simd-threaded.wasm', 'ort-wasm-simd-threaded.mjs']) {
+// Copy both the standard WASM runtime (`onnxruntime-web/wasm`) and the WebGPU runtime
+// (`onnxruntime-web/webgpu`, which uses the `asyncify` WASM build in onnxruntime-web@1.31.1).
+const ortFiles = [
+  'ort-wasm-simd-threaded.wasm',
+  'ort-wasm-simd-threaded.mjs',
+  'ort-wasm-simd-threaded.asyncify.wasm',
+  'ort-wasm-simd-threaded.asyncify.mjs',
+];
+for (const file of ortFiles) {
   cpSync(join(ortDist, file), join(ortTarget, file));
 }
-console.log('==> onnxruntime-web WASM runtime copied to public/vendor/ort');
+console.log('==> onnxruntime-web WASM & WebGPU runtimes copied to public/vendor/ort');
 
 await syncOcrModels();
 await import('./build-pixiv-browser-helper.mjs');
