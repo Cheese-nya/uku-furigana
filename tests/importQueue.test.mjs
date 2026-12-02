@@ -164,3 +164,108 @@ test('useImportQueue marks commit-review cancel as cancelled (not failed) and ab
     warnings: [],
   });
 });
+
+test('useImportQueue reports smooth per-page OCR progress (200ms throttle) while keeping 5% buckets for non-OCR stages', async () => {
+  const origDateNow = Date.now;
+  let fakeNow = 1000;
+  Date.now = () => fakeNow;
+
+  const progressEvents = [];
+  const itemOcrCurrents = [];
+
+  try {
+    const queue = harness.mount('useImportQueue', {
+      parse: async (file, opts) => {
+        // Non-OCR text stage: pages 1..4 all fall in 0-4% bucket (5% bucket 0) even with 300ms gaps.
+        opts?.onProgress?.({ stage: 'text', current: 1, total: 200 });
+        fakeNow += 300;
+        opts?.onProgress?.({ stage: 'text', current: 2, total: 200 });
+        fakeNow += 300;
+        opts?.onProgress?.({ stage: 'text', current: 4, total: 200 });
+        fakeNow += 300;
+        // Page 10 hits 5% (bucket 1) -> should emit.
+        opts?.onProgress?.({ stage: 'text', current: 10, total: 200 });
+
+        // OCR stage: bypasses 5% bucket and emits per page throttled to 200ms (plus stage change & final page).
+        fakeNow += 50;
+        opts?.onProgress?.({ stage: 'ocr', current: 1, total: 200 });
+        itemOcrCurrents.push(harness.latest().items[0]?.progress?.current);
+
+        // Within 200ms -> throttled
+        fakeNow += 50;
+        opts?.onProgress?.({ stage: 'ocr', current: 2, total: 200 });
+
+        // >= 200ms later, still inside 0-4% (2%) -> emitted!
+        fakeNow += 200;
+        opts?.onProgress?.({ stage: 'ocr', current: 3, total: 200 });
+        itemOcrCurrents.push(harness.latest().items[0]?.progress?.current);
+
+        // >= 200ms later, still inside 0-4% (2%) -> emitted!
+        fakeNow += 250;
+        opts?.onProgress?.({ stage: 'ocr', current: 4, total: 200 });
+        itemOcrCurrents.push(harness.latest().items[0]?.progress?.current);
+
+        // Final page (current === total) even 10ms later -> emitted immediately!
+        fakeNow += 10;
+        opts?.onProgress?.({ stage: 'ocr', current: 200, total: 200 });
+        itemOcrCurrents.push(harness.latest().items[0]?.progress?.current);
+
+        return {
+          title: file.name,
+          content: '本文',
+          format: 'pdf',
+          category: 'novel',
+          sourceOverrides: [],
+          srtCues: [],
+          images: [],
+          warnings: [],
+        };
+      },
+      fingerprint: async () => 'sha256:ocr-progress',
+      findDuplicate: () => null,
+      buildPreview: (file, parsed) => ({
+        fileName: file.name,
+        fileSize: file.size,
+        format: parsed.format,
+        title: parsed.title,
+        author: '',
+        category: parsed.category,
+        folderId: null,
+        description: '',
+        language: '',
+        publisher: '',
+        publishedAt: '',
+        series: '',
+        seriesIndex: '',
+        identifier: '',
+        stats: { characters: 2, lines: 1, chapters: 0, images: 0, rubies: 0, pages: 200 },
+        chapters: [],
+        sampleLines: ['本文'],
+        warnings: [],
+        duplicate: null,
+      }),
+      commit: async () => ({ id: 'b1' }),
+      onProgress: p => progressEvents.push(`${p.stage}:${p.percent}`),
+    });
+
+    queue.enqueue([new File(['pdf'], 'scan200.pdf')]);
+    await new Promise(r => setTimeout(r, 20));
+    harness.latest().cancel();
+    await new Promise(r => setTimeout(r, 10));
+
+    // Text stage: only bucket 0 (1%) and bucket 1 (5%) emitted.
+    assert.deepEqual(
+      progressEvents.filter(e => e.startsWith('text:')),
+      ['text:1', 'text:5'],
+    );
+    // OCR stage: emitted on stage change (page 1 -> 1%), page 3 (2%), page 4 (2%), and final page 200 (100%).
+    assert.deepEqual(
+      progressEvents.filter(e => e.startsWith('ocr:')),
+      ['ocr:1', 'ocr:2', 'ocr:2', 'ocr:100'],
+    );
+    assert.deepEqual(itemOcrCurrents, [1, 3, 4, 200]);
+  } finally {
+    Date.now = origDateNow;
+    harness.unmount();
+  }
+});

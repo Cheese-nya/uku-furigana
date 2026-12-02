@@ -23,11 +23,21 @@ import {
   runningHeadKey,
 } from './japaneseLayoutText';
 import { installPdfJsCompat } from './pdfjsCompat';
+import {
+  MAX_OCR_LONG_SIDE,
+  MAX_OCR_SPREAD_LONG_SIDE,
+  OCR_SPREAD_ASPECT_THRESHOLD,
+  computeOcrTargetLongSide,
+  encodeCanvasCover,
+  extractOcrPageIllustrations,
+  releaseCanvas,
+  type OcrIllustrationHooks,
+} from './imageImporter';
 import type { PdfLayout } from './libraryDatabase';
-import { reconstructOcrDocument } from './ocrLayout';
-import { recognizeCanvas } from './ocrService';
+import { reconstructOcrDocument, type OcrEmbeddedImage } from './ocrLayout';
+import { recognizeCanvas, recognizePagesWithService } from './ocrService';
 import { loadOcrSettings } from './ocrSettings';
-import type { OcrPageResult } from './ocrTypes';
+import type { OcrFigureBox, OcrPageResult } from './ocrTypes';
 import {
   defaultCoverEncoder,
   extractPageImages,
@@ -108,7 +118,7 @@ export type PdfLoader =
   | PdfDocumentLike
   | ((data: ArrayBuffer) => Promise<PdfDocumentLike> | PdfDocumentLike);
 
-export interface PdfImportOptions extends ImportOptions {
+export interface PdfImportOptions extends ImportOptions, OcrIllustrationHooks {
   /** Test seam: render page 1 as a cover without a DOM canvas. */
   renderCover?: (page: PdfPageLike) => Promise<EncodedImage | null>;
   /** Test seam: render a PDF page for OCR without a DOM canvas. */
@@ -120,6 +130,14 @@ export interface PdfImportOptions extends ImportOptions {
   encodeImage?: (image: unknown) => Promise<EncodedImage | null>;
   /** Test seam: pdf.js OPS constants (the browser extractor loads them itself). */
   ops?: PdfImageExtractionOptions['ops'];
+  /** Test seam: encode an OCR full-page illustration (`rect` omitted) or inline DEIM figure crop. */
+  encodeOcrFigure?: (
+    pageIndex: number,
+    canvas: HTMLCanvasElement | undefined,
+    rect?: OcrFigureBox,
+  ) => Promise<EncodedImage | null>;
+  /** Test seam: detect whether an OCR-rendered page canvas is blank. */
+  isBlankOcrCanvas?: (canvas: HTMLCanvasElement) => boolean;
 }
 
 function trimAscii(text: string): string {
@@ -581,6 +599,57 @@ function isMemoryError(error: unknown): boolean {
   return /RangeError|out of memory|memory allocation|Allocation/i.test(message);
 }
 
+const OCR_OOM_FALLBACK_LONG_SIDE = 1200;
+const OCR_BATCH_CHUNK_SIZE = 6;
+
+function emptyPdfOcrPageResult(pageIndex: number): OcrPageResult {
+  return {
+    pageIndex,
+    pageWidth: 0,
+    pageHeight: 0,
+    boxes: [],
+    engineUsed: 'ndlocr-lite',
+    elapsedMs: 0,
+    warnings: [],
+  };
+}
+
+async function pageHasImagePaintOps(
+  page: PdfPageLike,
+  options: PdfImportOptions,
+): Promise<boolean> {
+  if (!page.getOperatorList) return false;
+  let ops = options.ops;
+  if (!ops) {
+    try {
+      installPdfJsCompat();
+      const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      ops = pdfjs.OPS as unknown as PdfImageExtractionOptions['ops'];
+    } catch {
+      return false;
+    }
+  }
+  if (!ops) return false;
+  let operatorList: { fnArray: number[]; argsArray: unknown[][] };
+  try {
+    operatorList = await page.getOperatorList();
+  } catch {
+    return false;
+  }
+  const { paintImageXObject, paintJpegXObject, paintInlineImageXObject } = ops;
+  for (let i = 0; i < operatorList.fnArray.length; i += 1) {
+    const fn = operatorList.fnArray[i];
+    if (
+      (paintImageXObject !== undefined && fn === paintImageXObject)
+      || (paintJpegXObject !== undefined && fn === paintJpegXObject)
+      || (paintInlineImageXObject !== undefined && fn === paintInlineImageXObject)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function defaultOcrPageRenderer(
   page: PdfPageLike,
   maxLongSide: number,
@@ -596,18 +665,30 @@ async function defaultOcrPageRenderer(
   if (typeof renderable.render !== 'function') return null;
   const base = page.getViewport({ scale: 1 });
   const longSide = Math.max(base.width, base.height, 1);
-  const scale = Math.min(2.5, Math.max(1, maxLongSide / longSide));
+  const effectiveMaxLongSide =
+    maxLongSide >= MAX_OCR_LONG_SIDE && base.width > base.height * OCR_SPREAD_ASPECT_THRESHOLD
+      ? Math.max(maxLongSide, MAX_OCR_SPREAD_LONG_SIDE)
+      : maxLongSide;
+  const scale = Math.min(2.5, Math.max(1, effectiveMaxLongSide / longSide));
   const viewport = page.getViewport({ scale });
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(viewport.width));
   canvas.height = Math.max(1, Math.round(viewport.height));
   const context = canvas.getContext('2d');
-  if (!context) return null;
-  context.fillStyle = '#ffffff';
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  const task = renderable.render({ canvasContext: context, viewport, intent: 'print' });
-  await (task && typeof task === 'object' && 'promise' in task ? task.promise : task);
-  return { width: canvas.width, height: canvas.height, canvas };
+  if (!context) {
+    releaseCanvas(canvas);
+    return null;
+  }
+  try {
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    const task = renderable.render({ canvasContext: context, viewport, intent: 'print' });
+    await (task && typeof task === 'object' && 'promise' in task ? task.promise : task);
+    return { width: canvas.width, height: canvas.height, canvas };
+  } catch (error) {
+    releaseCanvas(canvas);
+    throw error;
+  }
 }
 
 async function defaultPdfRecognizePage(
@@ -624,6 +705,26 @@ async function defaultPdfRecognizePage(
   });
 }
 
+async function renderOcrPageWithFallback(
+  page: PdfPageLike,
+  pageSize: { width: number; height: number } | undefined,
+  options: PdfImportOptions,
+): Promise<{ width: number; height: number; canvas?: HTMLCanvasElement } | null> {
+  const renderer = options.renderOcrPage ?? defaultOcrPageRenderer;
+  const initialLongSide = pageSize
+    ? computeOcrTargetLongSide(pageSize.width, pageSize.height)
+    : MAX_OCR_LONG_SIDE;
+  try {
+    return await renderer(page, initialLongSide);
+  } catch (error) {
+    if (isMemoryError(error)) {
+      throwIfAborted(options.signal);
+      return renderer(page, OCR_OOM_FALLBACK_LONG_SIDE);
+    }
+    throw error;
+  }
+}
+
 async function recognizePdfPage(
   page: PdfPageLike,
   pageIndex: number,
@@ -632,25 +733,32 @@ async function recognizePdfPage(
   filterRuby: boolean,
 ): Promise<OcrPageResult> {
   const renderer = options.renderOcrPage ?? defaultOcrPageRenderer;
+  const initialLongSide = pageSize
+    ? computeOcrTargetLongSide(pageSize.width, pageSize.height)
+    : MAX_OCR_LONG_SIDE;
   const runAtSize = async (maxLongSide: number) => {
     const rendered = await renderer(page, maxLongSide);
-    const pageInput: OcrPageInput = {
-      canvas: rendered?.canvas,
-      width: rendered?.width ?? Math.round(pageSize?.width ?? 1000),
-      height: rendered?.height ?? Math.round(pageSize?.height ?? 1400),
-      pageIndex,
-    };
-    if (options.recognizePage) {
-      return options.recognizePage(pageInput);
+    try {
+      const pageInput: OcrPageInput = {
+        canvas: rendered?.canvas,
+        width: rendered?.width ?? Math.round(pageSize?.width ?? 1000),
+        height: rendered?.height ?? Math.round(pageSize?.height ?? 1400),
+        pageIndex,
+      };
+      if (options.recognizePage) {
+        return await options.recognizePage(pageInput);
+      }
+      return await defaultPdfRecognizePage(pageInput, options.signal, filterRuby);
+    } finally {
+      releaseCanvas(rendered?.canvas);
     }
-    return defaultPdfRecognizePage(pageInput, options.signal, filterRuby);
   };
   try {
-    return await runAtSize(1600);
+    return await runAtSize(initialLongSide);
   } catch (error) {
     if (isMemoryError(error)) {
       throwIfAborted(options.signal);
-      return runAtSize(1200);
+      return await runAtSize(OCR_OOM_FALLBACK_LONG_SIDE);
     }
     throw error;
   }
@@ -785,48 +893,222 @@ async function ocrScannedPdf(
   options: PdfImportOptions,
   filterRuby: boolean,
 ): Promise<ImportedBook> {
-  const pageResults: OcrPageResult[] = [];
+  const pageResults: OcrPageResult[] = new Array(doc.numPages);
+  const bookImages: ImportedBookImage[] = [];
+  const embeddedImages: OcrEmbeddedImage[] = [];
+  const illustrationHooks: OcrIllustrationHooks = {
+    encodeOcrFigure: options.encodeOcrFigure,
+    isBlankOcrCanvas: options.isBlankOcrCanvas,
+  };
+  let recognizedPagesCount = 0;
   let pagesFailed = 0;
+  let firstPageCleaned = false;
 
-  // Render page 1's cover before cleaning up page 1 so the scanned PDF keeps its cover.
+  // Honor explicit cover test seam upfront; otherwise reuse page 1's OCR canvas so page 1 isn't rendered twice.
   throwIfAborted(options.signal);
   let cover: EncodedImage | undefined;
-  if (firstPage && (options.renderCover || typeof document !== 'undefined')) {
+  if (firstPage && options.renderCover) {
     try {
-      const encoder = options.renderCover ?? defaultCoverEncoder;
-      cover = (await encoder(firstPage)) ?? undefined;
+      cover = (await options.renderCover(firstPage)) ?? undefined;
     } catch {
       // Best effort.
     }
   }
 
-  for (let pageNum = 1; pageNum <= doc.numPages; pageNum += 1) {
-    throwIfAborted(options.signal);
-    const pageIndex = pageNum - 1;
-    report(options, { stage: 'ocr', current: pageNum, total: doc.numPages });
-    const page = pageNum === 1 && firstPage ? firstPage : await doc.getPage(pageNum);
-    const size = pageSizes.get(pageIndex) ?? readPageSize(page) ?? undefined;
-    try {
-      const result = await recognizePdfPage(page, pageIndex, size, options, filterRuby);
-      pageResults.push(result);
-    } catch (error) {
-      if (error instanceof ImportError && error.code === 'cancelled') throw error;
-      if (options.signal?.aborted) throw new ImportError('cancelled', 'Import cancelled');
-      pagesFailed += 1;
-    } finally {
+  try {
+    if (options.recognizePage) {
+      for (let pageNum = 1; pageNum <= doc.numPages; pageNum += 1) {
+        throwIfAborted(options.signal);
+        const pageIndex = pageNum - 1;
+        report(options, { stage: 'ocr', current: pageNum, total: doc.numPages });
+        const page = pageNum === 1 && firstPage ? firstPage : await doc.getPage(pageNum);
+        const size = pageSizes.get(pageIndex) ?? readPageSize(page) ?? undefined;
+        let rendered: { width: number; height: number; canvas?: HTMLCanvasElement } | null = null;
+        try {
+          rendered = await renderOcrPageWithFallback(page, size, options);
+          if (pageIndex === 0 && !cover && rendered?.canvas) {
+            cover = (await encodeCanvasCover(rendered.canvas).catch(() => undefined)) ?? undefined;
+          }
+          const pageInput: OcrPageInput = {
+            canvas: rendered?.canvas,
+            width: rendered?.width ?? Math.round(size?.width ?? 1000),
+            height: rendered?.height ?? Math.round(size?.height ?? 1400),
+            pageIndex,
+          };
+          const result = await options.recognizePage(pageInput);
+          const indexed: OcrPageResult = { ...result, pageIndex };
+          pageResults[pageIndex] = indexed;
+          recognizedPagesCount += 1;
+          await extractOcrPageIllustrations(
+            pageIndex,
+            indexed,
+            rendered?.canvas,
+            filterRuby,
+            illustrationHooks,
+            bookImages,
+            embeddedImages,
+          );
+        } catch (error) {
+          if (error instanceof ImportError && error.code === 'cancelled') throw error;
+          if (options.signal?.aborted) throw new ImportError('cancelled', 'Import cancelled');
+          pagesFailed += 1;
+          pageResults[pageIndex] = emptyPdfOcrPageResult(pageIndex);
+        } finally {
+          releaseCanvas(rendered?.canvas);
+          if (page === firstPage) firstPageCleaned = true;
+          try {
+            page.cleanup?.();
+          } catch {
+            // Ignore cleanup failures.
+          }
+        }
+      }
+    } else {
+      let completedPages = 0;
+      if (doc.numPages > 0) {
+        report(options, { stage: 'ocr', current: 0, total: doc.numPages });
+      }
+      for (let chunkStart = 0; chunkStart < doc.numPages; chunkStart += OCR_BATCH_CHUNK_SIZE) {
+        throwIfAborted(options.signal);
+        const chunkEnd = Math.min(doc.numPages, chunkStart + OCR_BATCH_CHUNK_SIZE);
+        const chunkEntries: Array<{ pageIndex: number; canvas: HTMLCanvasElement; width: number; height: number }> = [];
+
+        try {
+          for (let pageIndex = chunkStart; pageIndex < chunkEnd; pageIndex += 1) {
+            throwIfAborted(options.signal);
+            const pageNum = pageIndex + 1;
+            const page = pageNum === 1 && firstPage ? firstPage : await doc.getPage(pageNum);
+            const size = pageSizes.get(pageIndex) ?? readPageSize(page) ?? undefined;
+            try {
+              const rendered = await renderOcrPageWithFallback(page, size, options);
+              if (!rendered?.canvas) {
+                throw new ImportError('ocr-failed', 'No canvas available to run OCR on PDF page');
+              }
+              if (pageIndex === 0 && !cover) {
+                cover = (await encodeCanvasCover(rendered.canvas).catch(() => undefined)) ?? undefined;
+              }
+              chunkEntries.push({
+                pageIndex,
+                canvas: rendered.canvas,
+                width: rendered.width,
+                height: rendered.height,
+              });
+            } catch (error) {
+              if (error instanceof ImportError && error.code === 'cancelled') throw error;
+              if (options.signal?.aborted) throw new ImportError('cancelled', 'Import cancelled');
+              pagesFailed += 1;
+              pageResults[pageIndex] = emptyPdfOcrPageResult(pageIndex);
+              completedPages += 1;
+              report(options, { stage: 'ocr', current: completedPages, total: doc.numPages });
+            } finally {
+              if (page === firstPage) firstPageCleaned = true;
+              try {
+                page.cleanup?.();
+              } catch {
+                // Ignore cleanup failures.
+              }
+            }
+          }
+
+          if (chunkEntries.length === 0) continue;
+
+          const chunkBaseCompleted = completedPages;
+          let chunkResults: Array<OcrPageResult | null> | null = null;
+          try {
+            const batchResults = await recognizePagesWithService(
+              chunkEntries.map(entry => ({ pageIndex: entry.pageIndex, canvas: entry.canvas })),
+              {
+                signal: options.signal,
+                filterRuby,
+                chunkSize: OCR_BATCH_CHUNK_SIZE,
+                onPageDone: () => {
+                  completedPages += 1;
+                  report(options, { stage: 'ocr', current: completedPages, total: doc.numPages });
+                },
+              },
+            );
+            chunkResults = batchResults;
+          } catch (error) {
+            if (error instanceof ImportError && error.code === 'cancelled') throw error;
+            if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+              throw new ImportError('cancelled', 'Import cancelled');
+            }
+            completedPages = chunkBaseCompleted;
+            if (chunkEntries.length === 1) {
+              pagesFailed += 1;
+              pageResults[chunkEntries[0].pageIndex] = emptyPdfOcrPageResult(chunkEntries[0].pageIndex);
+              completedPages += 1;
+              report(options, { stage: 'ocr', current: Math.min(doc.numPages, completedPages), total: doc.numPages });
+              continue;
+            }
+            // Fallback to per-page recognition so one failing page doesn't discard the whole chunk.
+            chunkResults = [];
+            for (const entry of chunkEntries) {
+              throwIfAborted(options.signal);
+              try {
+                const singleRes = await recognizeCanvas(entry.canvas, {
+                  signal: options.signal,
+                  filterRuby,
+                });
+                chunkResults.push(singleRes);
+              } catch (singleErr) {
+                if (singleErr instanceof ImportError && singleErr.code === 'cancelled') throw singleErr;
+                if (options.signal?.aborted || (singleErr instanceof Error && singleErr.name === 'AbortError')) {
+                  throw new ImportError('cancelled', 'Import cancelled');
+                }
+                pagesFailed += 1;
+                pageResults[entry.pageIndex] = emptyPdfOcrPageResult(entry.pageIndex);
+                chunkResults.push(null);
+              } finally {
+                completedPages += 1;
+                report(options, { stage: 'ocr', current: Math.min(doc.numPages, completedPages), total: doc.numPages });
+              }
+            }
+          }
+
+          for (let i = 0; i < chunkEntries.length; i += 1) {
+            const entry = chunkEntries[i];
+            const res = chunkResults[i];
+            if (!res) continue;
+            const indexed: OcrPageResult = { ...res, pageIndex: entry.pageIndex };
+            pageResults[entry.pageIndex] = indexed;
+            recognizedPagesCount += 1;
+            await extractOcrPageIllustrations(
+              entry.pageIndex,
+              indexed,
+              entry.canvas,
+              filterRuby,
+              illustrationHooks,
+              bookImages,
+              embeddedImages,
+            );
+          }
+        } finally {
+          for (const entry of chunkEntries) {
+            releaseCanvas(entry.canvas);
+          }
+        }
+      }
+    }
+  } finally {
+    if (firstPage && !firstPageCleaned) {
       try {
-        page.cleanup?.();
+        firstPage.cleanup?.();
       } catch {
         // Ignore cleanup failures.
       }
     }
   }
 
-  if (pageResults.length === 0 && pagesFailed > 0) {
+  for (let i = 0; i < pageResults.length; i += 1) {
+    if (!pageResults[i]) pageResults[i] = emptyPdfOcrPageResult(i);
+  }
+
+  if (recognizedPagesCount === 0 && pagesFailed > 0) {
     throw new ImportError('ocr-failed', 'OCR failed on every page of this PDF');
   }
 
-  const docResult = reconstructOcrDocument(pageResults, { filterRuby });
+  const docResult = reconstructOcrDocument(pageResults, { filterRuby, images: embeddedImages });
   if (!docResult.text || docResult.text.replace(/\s+/g, '').length === 0) {
     throw new ImportError('empty-book', 'OCR did not recognize readable text in this PDF');
   }
@@ -847,7 +1129,7 @@ async function ocrScannedPdf(
       ? docResult.chapters
       : [];
 
-  const warnings: ImportWarning[] = [{ code: 'ocr-recognized', count: pageResults.length }];
+  const warnings: ImportWarning[] = [{ code: 'ocr-recognized', count: recognizedPagesCount }];
   if (docResult.warnings.some(w => w.code === 'ocr-low-confidence')) warnings.push({ code: 'ocr-low-confidence' });
   if (pagesFailed > 0) warnings.push({ code: 'ocr-pages-failed', count: pagesFailed });
   if (outlineChapters.length === 0 && docResult.chapters.length >= 2) {
@@ -863,7 +1145,7 @@ async function ocrScannedPdf(
     text: docResult.text,
     overrides: [],
     chapters,
-    images: [],
+    images: bookImages,
     warnings,
     defaultWritingMode: docResult.defaultWritingMode,
     ...(meta.description ? { description: meta.description } : {}),
@@ -911,11 +1193,12 @@ export async function importPdf(
   const extractedImages: PdfImageItem[] = [];
   const seenImages = new Set<string>();
   let imagesFailed = 0;
-  const pageStats: Array<{ pageIndex: number; pageChars: number; hasScanImage: boolean }> = [];
+  const pageStats: Array<{ pageIndex: number; pageChars: number }> = [];
 
   const canRenderCover = Boolean(options.renderCover)
     || (typeof document !== 'undefined');
 
+  // Pass 1: fast text-only probe across all pages (never decodes/encodes images here).
   for (let pageNum = 1; pageNum <= doc.numPages; pageNum += 1) {
     throwIfAborted(options.signal);
     const pageIndex = pageNum - 1;
@@ -1039,22 +1322,7 @@ export async function importPdf(
     }
     flushVisualLine();
 
-    let hasScanImage = false;
-    if (!(pageIndex === 0 && canRenderCover)) {
-      throwIfAborted(options.signal);
-      report(options, { stage: 'images', current: pageIndex + 1, total: doc.numPages });
-      const extracted = await extractPageImages(page, pageIndex, pageViewportSize, {
-        signal: options.signal,
-        encodeImage: options.encodeImage,
-        ops: options.ops,
-        pageTextChars: pageChars,
-        seen: seenImages,
-      });
-      extractedImages.push(...extracted.images);
-      imagesFailed += extracted.failed;
-      hasScanImage = extracted.images.length > 0;
-    }
-    pageStats.push({ pageIndex, pageChars, hasScanImage });
+    pageStats.push({ pageIndex, pageChars });
     if (page !== firstPage) {
       try {
         page.cleanup?.();
@@ -1077,48 +1345,89 @@ export async function importPdf(
     throw new ScannedPdfError();
   }
 
-  // Hybrid PDFs: pages with almost no text layer (<10 chars) and a scanned image are OCR'd individually.
+  // Pass 2 (text-layer & hybrid PDFs): extract illustrations on normal pages, and OCR sparse
+  // image pages first so raw scan images are never redundantly decoded/encoded when OCR replaces them.
   const ocrParagraphsByPage = new Map<number, string[]>();
   const ocrSucceededPages = new Set<number>();
   let hybridOcrLowConfidence = false;
   let hybridOcrFailed = 0;
-  if (canUseOcr) {
-    const sparsePages = pageStats.filter(stat => stat.pageChars < 10 && stat.hasScanImage);
-    for (let i = 0; i < sparsePages.length; i += 1) {
-      const stat = sparsePages[i];
-      throwIfAborted(options.signal);
-      report(options, { stage: 'ocr', current: i + 1, total: sparsePages.length });
-      const page = await doc.getPage(stat.pageIndex + 1);
-      const size = pageSizes.get(stat.pageIndex) ?? readPageSize(page) ?? undefined;
-      try {
-        const result = await recognizePdfPage(page, stat.pageIndex, size, options, ocrSettings.filterRuby);
-        const pageDoc = reconstructOcrDocument([result], { filterRuby: ocrSettings.filterRuby });
-        const ocrParagraphs = pageDoc.text.split('\n').filter(line => line.trim().length > 0);
-        const ocrChars = pageDoc.text.replace(/\s+/g, '').length;
-        if (ocrChars >= 10 && ocrParagraphs.length > 0) {
-          ocrParagraphsByPage.set(stat.pageIndex, ocrParagraphs);
-          ocrSucceededPages.add(stat.pageIndex);
-          if (pageDoc.warnings.some(w => w.code === 'ocr-low-confidence')) hybridOcrLowConfidence = true;
-        }
-      } catch (error) {
-        if (error instanceof ImportError && error.code === 'cancelled') throw error;
-        if (options.signal?.aborted) throw new ImportError('cancelled', 'Import cancelled');
-        hybridOcrFailed += 1;
-      } finally {
-        if (page !== firstPage) {
-          try {
-            page.cleanup?.();
-          } catch {
-            // Ignore cleanup errors.
+  const potentialSparseCount = canUseOcr
+    ? pageStats.filter(
+      stat => !(stat.pageIndex === 0 && canRenderCover) && stat.pageChars < 10 && pageSizes.has(stat.pageIndex),
+    ).length
+    : 0;
+  let sparseOcrAttempted = 0;
+
+  for (const stat of pageStats) {
+    const { pageIndex, pageChars } = stat;
+    if (pageIndex === 0 && canRenderCover) continue;
+    const pageViewportSize = pageSizes.get(pageIndex) ?? null;
+    if (!pageViewportSize) continue;
+
+    throwIfAborted(options.signal);
+    const page = pageIndex === 0 && firstPage ? firstPage : await doc.getPage(pageIndex + 1);
+    try {
+      if (canUseOcr && pageChars < 10) {
+        const hasImageOp = await pageHasImagePaintOps(page, options);
+        if (!hasImageOp) continue;
+
+        sparseOcrAttempted += 1;
+        report(options, {
+          stage: 'ocr',
+          current: sparseOcrAttempted,
+          total: Math.max(sparseOcrAttempted, potentialSparseCount),
+        });
+        let replacedByOcr = false;
+        try {
+          const result = await recognizePdfPage(page, pageIndex, pageViewportSize, options, ocrSettings.filterRuby);
+          const pageDoc = reconstructOcrDocument([result], { filterRuby: ocrSettings.filterRuby });
+          const ocrParagraphs = pageDoc.text.split('\n').filter(line => line.trim().length > 0);
+          const ocrChars = pageDoc.text.replace(/\s+/g, '').length;
+          if (ocrChars >= 10 && ocrParagraphs.length > 0) {
+            ocrParagraphsByPage.set(pageIndex, ocrParagraphs);
+            ocrSucceededPages.add(pageIndex);
+            replacedByOcr = true;
+            if (pageDoc.warnings.some(w => w.code === 'ocr-low-confidence')) hybridOcrLowConfidence = true;
           }
+        } catch (error) {
+          if (error instanceof ImportError && error.code === 'cancelled') throw error;
+          if (options.signal?.aborted) throw new ImportError('cancelled', 'Import cancelled');
+          hybridOcrFailed += 1;
         }
+
+        if (!replacedByOcr) {
+          // Sparse page had < 10 OCR chars (e.g. a genuine full-page illustration) or OCR failed: keep images.
+          throwIfAborted(options.signal);
+          report(options, { stage: 'images', current: pageIndex + 1, total: doc.numPages });
+          const extracted = await extractPageImages(page, pageIndex, pageViewportSize, {
+            signal: options.signal,
+            encodeImage: options.encodeImage,
+            ops: options.ops,
+            pageTextChars: pageChars,
+            seen: seenImages,
+          });
+          extractedImages.push(...extracted.images);
+          imagesFailed += extracted.failed;
+        }
+      } else {
+        throwIfAborted(options.signal);
+        report(options, { stage: 'images', current: pageIndex + 1, total: doc.numPages });
+        const extracted = await extractPageImages(page, pageIndex, pageViewportSize, {
+          signal: options.signal,
+          encodeImage: options.encodeImage,
+          ops: options.ops,
+          pageTextChars: pageChars,
+          seen: seenImages,
+        });
+        extractedImages.push(...extracted.images);
+        imagesFailed += extracted.failed;
       }
-    }
-    if (ocrSucceededPages.size > 0) {
-      // Drop the raw scanned-page images for pages replaced by recognized OCR text.
-      for (let i = extractedImages.length - 1; i >= 0; i -= 1) {
-        if (ocrSucceededPages.has(extractedImages[i].pageIndex)) {
-          extractedImages.splice(i, 1);
+    } finally {
+      if (page !== firstPage) {
+        try {
+          page.cleanup?.();
+        } catch {
+          // Ignore cleanup errors.
         }
       }
     }

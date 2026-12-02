@@ -998,3 +998,296 @@ test('importPdf OCRs sparse scanned pages inside hybrid PDFs without duplicating
   assert.deepEqual(book.pageStarts, [0, 1, 2]);
   assert.equal(book.warnings.some(w => w.code === 'ocr-recognized' && w.count === 1), true);
 });
+
+function makePixelCanvas(width, height, fillRgb = [255, 255, 255], paintPatch = null) {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i += 1) {
+    data[i * 4] = fillRgb[0];
+    data[i * 4 + 1] = fillRgb[1];
+    data[i * 4 + 2] = fillRgb[2];
+    data[i * 4 + 3] = 255;
+  }
+  if (paintPatch) {
+    for (let y = paintPatch.y; y < paintPatch.y + paintPatch.h; y += 1) {
+      for (let x = paintPatch.x; x < paintPatch.x + paintPatch.w; x += 1) {
+        const off = (y * width + x) * 4;
+        data[off] = paintPatch.rgb[0];
+        data[off + 1] = paintPatch.rgb[1];
+        data[off + 2] = paintPatch.rgb[2];
+        data[off + 3] = 255;
+      }
+    }
+  }
+  return {
+    width,
+    height,
+    getContext: () => ({
+      getImageData: () => ({ data }),
+    }),
+  };
+}
+
+test('importPdf Pass-1 fast probe makes zero encodeImage/getOperatorList calls on scanned PDFs, adapts spread resolution, and releases canvases', async () => {
+  let operatorListCalls = 0;
+  let encodeImageCalls = 0;
+  const requestedLongSides = [];
+  const createdCanvases = [];
+  const imageObject = { width: 800, height: 1200, kind: 1, data: new Uint8Array([1, 0, 1]) };
+
+  const scannedLoader = {
+    numPages: 2,
+    getPage(n) {
+      return {
+        // Page 1 is a landscape two-page spread (1600x1000 -> aspect 1.6 > 1.25); Page 2 is portrait.
+        getViewport: () => (n === 1 ? { width: 1600, height: 1000 } : { width: 800, height: 1200 }),
+        getTextContent: () => ({ items: [] }),
+        getOperatorList: async () => {
+          operatorListCalls += 1;
+          return { fnArray: [1], argsArray: [['ImScan']] };
+        },
+        objs: { get: name => (name === 'ImScan' ? imageObject : undefined) },
+      };
+    },
+    getMetadata: () => ({ info: { Title: 'Scanned Spread' } }),
+    getOutline: () => null,
+    getPageIndex: () => 0,
+    getDestination: () => null,
+  };
+
+  const book = await importPdf(new ArrayBuffer(8), 'scanned-spread.pdf', scannedLoader, {
+    ocr: 'force',
+    ops: { paintImageXObject: 1 },
+    encodeImage: async () => {
+      encodeImageCalls += 1;
+      return { mime: 'image/jpeg', data: new Uint8Array([1]) };
+    },
+    renderCover: async () => ({ mime: 'image/jpeg', data: new Uint8Array([2]) }),
+    renderOcrPage: async (page, maxLongSide) => {
+      requestedLongSides.push(maxLongSide);
+      const vp = page.getViewport({ scale: 1 });
+      const canvas = makePixelCanvas(64, 64);
+      createdCanvases.push(canvas);
+      return { width: vp.width, height: vp.height, canvas };
+    },
+    recognizePage: async ({ pageIndex, width, height }) => ({
+      pageIndex,
+      pageWidth: width,
+      pageHeight: height,
+      engineUsed: 'ndlocr-lite',
+      elapsedMs: 10,
+      warnings: [],
+      boxes: [
+        {
+          x: 100,
+          y: 120,
+          width: 400,
+          height: 30,
+          text: pageIndex === 0 ? '見開き一頁目の本文テキストがここに続きます。' : '通常二頁目の本文テキストがここに続きます。',
+          confidence: 0.95,
+          role: 'main',
+          vertical: false,
+        },
+      ],
+    }),
+  });
+
+  assert.equal(operatorListCalls, 0, 'Pass 1 must not call getOperatorList on scanned PDFs');
+  assert.equal(encodeImageCalls, 0, 'Pass 1 must never call encodeImage on scanned PDFs');
+  assert.deepEqual(requestedLongSides, [2200, 1600]);
+  assert.equal(createdCanvases.length, 2);
+  for (const canvas of createdCanvases) {
+    assert.equal(canvas.width, 0);
+    assert.equal(canvas.height, 0);
+  }
+  assert.deepEqual(book.text.split('\n'), [
+    '見開き一頁目の本文テキストがここに続きます。',
+    '通常二頁目の本文テキストがここに続きます。',
+  ]);
+});
+
+test('importPdf scanned OCR retains full-page & DEIM inline illustrations while skipping page-1 cover and blank pages', async () => {
+  const canvases = [
+    makePixelCanvas(64, 64, [255, 255, 255], { x: 8, y: 8, w: 40, h: 40, rgb: [30, 50, 90] }), // Page 0: cover (skipped)
+    makePixelCanvas(64, 64, [255, 255, 255], { x: 10, y: 10, w: 44, h: 44, rgb: [20, 40, 120] }), // Page 1: full-page illustration
+    makePixelCanvas(64, 64, [250, 248, 244]), // Page 2: blank uniform cream page (skipped)
+    makePixelCanvas(64, 64, [255, 255, 255], { x: 16, y: 16, w: 32, h: 32, rgb: [60, 60, 60] }), // Page 3: text + DEIM figures
+  ];
+
+  const scannedLoader = {
+    numPages: 4,
+    getPage: () => ({
+      getViewport: () => ({ width: 800, height: 1200 }),
+      getTextContent: () => ({ items: [] }),
+    }),
+    getMetadata: () => ({ info: { Title: 'Illustrated Scan' } }),
+    getOutline: () => null,
+    getPageIndex: () => 0,
+    getDestination: () => null,
+  };
+
+  let pageCursor = 0;
+  const encodeFigureCalls = [];
+  const book = await importPdf(new ArrayBuffer(8), 'illustrated-scan.pdf', scannedLoader, {
+    ocr: 'force',
+    renderCover: async () => ({ mime: 'image/jpeg', data: new Uint8Array([7]) }),
+    renderOcrPage: async () => {
+      const canvas = canvases[pageCursor];
+      pageCursor += 1;
+      return { width: 800, height: 1200, canvas };
+    },
+    encodeOcrFigure: async (pageIndex, _canvas, rect) => {
+      encodeFigureCalls.push({ pageIndex, rect });
+      return { mime: 'image/jpeg', data: new Uint8Array([pageIndex + 10, rect ? 1 : 0]) };
+    },
+    recognizePage: async ({ pageIndex }) => {
+      if (pageIndex === 0) {
+        // Cover page with short title (< 15 chars): must NOT be saved as full-page illustration.
+        return {
+          pageIndex,
+          pageWidth: 800,
+          pageHeight: 1200,
+          engineUsed: 'ndlocr-lite',
+          elapsedMs: 8,
+          warnings: [],
+          boxes: [
+            { x: 200, y: 100, width: 300, height: 40, text: '表紙', confidence: 0.95, role: 'title', vertical: false },
+          ],
+        };
+      }
+      if (pageIndex === 1 || pageIndex === 2) {
+        return {
+          pageIndex,
+          pageWidth: 800,
+          pageHeight: 1200,
+          engineUsed: 'ndlocr-lite',
+          elapsedMs: 8,
+          warnings: [],
+          boxes: [],
+        };
+      }
+      // Page 3: text page with 3 DEIM figures: valid inline figure, too-small figure, text-overlapping figure.
+      return {
+        pageIndex,
+        pageWidth: 800,
+        pageHeight: 1200,
+        engineUsed: 'ndlocr-lite',
+        elapsedMs: 12,
+        warnings: [],
+        boxes: [
+          { x: 60, y: 80, width: 680, height: 32, text: '挿絵の上にある本文の段落です。十分な文字数があります。', confidence: 0.96, role: 'main', vertical: false },
+          { x: 60, y: 900, width: 680, height: 200, text: '挿絵の下にある本文の段落です。こちらも十分な文字数があります。', confidence: 0.95, role: 'main', vertical: false },
+        ],
+        figures: [
+          // Valid: 500x360 = 180,000 / 960,000 = 18.75% >= 12%, zero text overlap.
+          { x: 150, y: 260, width: 500, height: 360, confidence: 0.91, className: 'block_fig' },
+          // Rejected: too small (100x100 < 120).
+          { x: 100, y: 650, width: 100, height: 100, confidence: 0.88, className: 'block_fig' },
+          // Rejected: overlaps >= 35% with bottom text box (y 900..1100).
+          { x: 60, y: 880, width: 680, height: 220, confidence: 0.82, className: 'block_fig' },
+        ],
+      };
+    },
+  });
+
+  assert.equal(book.images.length, 2);
+  assert.deepEqual(book.images.map(img => img.id), ['img-1', 'img-2']);
+  assert.deepEqual(encodeFigureCalls.map(c => [c.pageIndex, Boolean(c.rect)]), [
+    [1, false],
+    [3, true],
+  ]);
+  assert.deepEqual(book.text.split('\n'), [
+    '表紙',
+    imageLine('img-1'),
+    '挿絵の上にある本文の段落です。十分な文字数があります。',
+    imageLine('img-2'),
+    '挿絵の下にある本文の段落です。こちらも十分な文字数があります。',
+  ]);
+  for (const canvas of canvases) {
+    assert.equal(canvas.width, 0);
+    assert.equal(canvas.height, 0);
+  }
+});
+
+test('importPdf hybrid PDF avoids encodeImage on OCR-replaced sparse pages while keeping genuine illustration pages', async () => {
+  const scanImg = { width: 500, height: 700, kind: 1, data: new Uint8Array([1, 2, 3]) };
+  const illustImg = { width: 500, height: 700, kind: 1, data: new Uint8Array([4, 5, 6]) };
+  const encodedObjects = [];
+  const ocrCalledOn = [];
+
+  const hybridLoader = {
+    numPages: 4,
+    getPage(n) {
+      return {
+        getViewport: () => ({ width: 600, height: 800 }),
+        getTextContent: () => ({
+          items:
+            n === 1
+              ? [makeItem('　一頁目の通常テキストです。十分な長さを確保してハイブリッド判定を通します。', { y: 740 })]
+              : n === 4
+                ? [makeItem('　四頁目の通常テキストです。こちらも通常の文字レイヤとして十分に長いです。', { y: 740 })]
+                : [],
+        }),
+        getOperatorList: async () => {
+          if (n === 2) return { fnArray: [1], argsArray: [['ImScan']] };
+          if (n === 3) return { fnArray: [1], argsArray: [['ImIllust']] };
+          return { fnArray: [], argsArray: [] };
+        },
+        objs: {
+          get: name => (name === 'ImScan' ? scanImg : name === 'ImIllust' ? illustImg : undefined),
+        },
+      };
+    },
+    getMetadata: () => ({ info: { Title: 'Hybrid With Illustration' } }),
+    getOutline: () => null,
+    getPageIndex: () => 0,
+    getDestination: () => null,
+  };
+
+  const book = await importPdf(new ArrayBuffer(8), 'hybrid-illust.pdf', hybridLoader, {
+    ocr: 'auto',
+    renderCover: async () => ({ mime: 'image/png', data: new Uint8Array([8]) }),
+    ops: { paintImageXObject: 1 },
+    encodeImage: async img => {
+      encodedObjects.push(img);
+      return { mime: 'image/jpeg', data: new Uint8Array([9]) };
+    },
+    recognizePage: async ({ pageIndex }) => {
+      ocrCalledOn.push(pageIndex);
+      if (pageIndex === 1) {
+        return {
+          pageIndex,
+          pageWidth: 600,
+          pageHeight: 800,
+          engineUsed: 'ndlocr-lite',
+          elapsedMs: 10,
+          warnings: [],
+          boxes: [
+            { x: 60, y: 100, width: 480, height: 28, text: '二頁目はスキャン文字認識に成功しました。', confidence: 0.95, role: 'main', vertical: false },
+          ],
+        };
+      }
+      // Page 3 (index 2): genuine full-page illustration with no recognized text.
+      return {
+        pageIndex,
+        pageWidth: 600,
+        pageHeight: 800,
+        engineUsed: 'ndlocr-lite',
+        elapsedMs: 10,
+        warnings: [],
+        boxes: [],
+      };
+    },
+  });
+
+  assert.deepEqual(ocrCalledOn, [1, 2]);
+  assert.deepEqual(encodedObjects, [illustImg], 'encodeImage must skip OCR-replaced scan page and only encode genuine illustration');
+  assert.equal(book.images.length, 1);
+  assert.equal(book.images[0].id, 'img-1');
+  assert.deepEqual(book.text.split('\n'), [
+    '　一頁目の通常テキストです。十分な長さを確保してハイブリッド判定を通します。',
+    '二頁目はスキャン文字認識に成功しました。',
+    imageLine('img-1'),
+    '　四頁目の通常テキストです。こちらも通常の文字レイヤとして十分に長いです。',
+  ]);
+  assert.deepEqual(book.pageStarts, [0, 1, 2, 3]);
+});
