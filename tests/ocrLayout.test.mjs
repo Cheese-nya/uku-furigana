@@ -442,3 +442,73 @@ test('reconstructOcrDocument inserts full-page and inline illustration anchors a
     '左側の段落です。',
   ]);
 });
+
+test('reconstructOcrDocument respects spread half-page, 二段組 tier, and vertical X-order for inline figures', () => {
+  // 1. Vertical 見開き spread: lower-right paragraph on right page vs top-left figure on left page
+  const verticalSpreadPage = makePage(
+    1,
+    [
+      { x: 1500, y: 500, width: 34, height: 420, text: '右ページ下部の段落です。', confidence: 0.96, role: 'main', vertical: true },
+      { x: 400, y: 520, width: 34, height: 420, text: '左ページ挿絵下の段落です。', confidence: 0.96, role: 'main', vertical: true },
+    ],
+    { width: 2000, height: 1400 },
+  );
+  const vsDoc = reconstructOcrDocument([verticalSpreadPage], {
+    images: [{ id: 'img-20', pageIndex: 0, x: 250, y: 80, width: 360, height: 340 }],
+  });
+  assert.deepEqual(vsDoc.text.split('\n'), [
+    '右ページ下部の段落です。',
+    imageLine('img-20'),
+    '左ページ挿絵下の段落です。',
+  ]);
+
+  // 2. Horizontal 見開き spread: bottom-left paragraph on left page vs top-right figure on right page
+  const horizontalSpreadPage = makePage(
+    1,
+    [
+      { x: 100, y: 700, width: 700, height: 28, text: '左ページ下部の段落です。', confidence: 0.96, role: 'main', vertical: false },
+      { x: 1180, y: 520, width: 700, height: 28, text: '右ページ挿絵下の段落です。', confidence: 0.96, role: 'main', vertical: false },
+    ],
+    { width: 2000, height: 1400 },
+  );
+  const hsDoc = reconstructOcrDocument([horizontalSpreadPage], {
+    images: [{ id: 'img-21', pageIndex: 0, x: 1200, y: 80, width: 600, height: 340 }],
+  });
+  assert.deepEqual(hsDoc.text.split('\n'), [
+    '左ページ下部の段落です。',
+    imageLine('img-21'),
+    '右ページ挿絵下の段落です。',
+  ]);
+
+  // 3. Single-tier vertical page: short lower-right column vs top-left figure above left column
+  const singleTierVertical = makePage(1, [
+    { x: 760, y: 520, width: 34, height: 380, text: '右下の短い段落です。', confidence: 0.96, role: 'main', vertical: true },
+    { x: 300, y: 460, width: 34, height: 420, text: '左上挿絵の直下の段落です。', confidence: 0.96, role: 'main', vertical: true },
+  ]);
+  const stDoc = reconstructOcrDocument([singleTierVertical], {
+    images: [{ id: 'img-22', pageIndex: 0, x: 200, y: 80, width: 260, height: 300 }],
+  });
+  assert.deepEqual(stDoc.text.split('\n'), [
+    '右下の短い段落です。',
+    imageLine('img-22'),
+    '左上挿絵の直下の段落です。',
+  ]);
+
+  // 4. Vertical 二段組: upper tier -> lower-right figure -> lower-left paragraphs
+  const twoTierVertical = makePage(1, [
+    { x: 760, y: 80, width: 34, height: 420, text: '上段右の段落です。', confidence: 0.96, role: 'main', vertical: true },
+    { x: 260, y: 80, width: 34, height: 420, text: '上段左の段落です。', confidence: 0.96, role: 'main', vertical: true },
+    { x: 520, y: 640, width: 34, height: 420, text: '下段中の段落です。', confidence: 0.96, role: 'main', vertical: true },
+    { x: 260, y: 640, width: 34, height: 420, text: '下段左の段落です。', confidence: 0.96, role: 'main', vertical: true },
+  ]);
+  const ttDoc = reconstructOcrDocument([twoTierVertical], {
+    images: [{ id: 'img-23', pageIndex: 0, x: 640, y: 640, width: 200, height: 340 }],
+  });
+  assert.deepEqual(ttDoc.text.split('\n'), [
+    '上段右の段落です。',
+    '上段左の段落です。',
+    imageLine('img-23'),
+    '下段中の段落です。',
+    '下段左の段落です。',
+  ]);
+});

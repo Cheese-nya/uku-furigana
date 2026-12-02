@@ -292,7 +292,7 @@ function countDistinctVerticalColumns(boxes: readonly OcrRawBox[], medianThick: 
 function findVerticalTwoTierCut(
   boxes: readonly OcrRawBox[],
   medianThick: number,
-): { top: OcrRawBox[]; bottom: OcrRawBox[] } | null {
+): { cut: number; top: OcrRawBox[]; bottom: OcrRawBox[] } | null {
   const yIntervals = boxes.map(b => ({ start: b.y, end: b.y + b.height }));
   const gaps = findCleanGaps(yIntervals, medianThick * 1.2);
   for (const { cut } of gaps) {
@@ -304,29 +304,59 @@ function findVerticalTwoTierCut(
       countDistinctVerticalColumns(top, medianThick) >= 2 &&
       countDistinctVerticalColumns(bottom, medianThick) >= 2
     ) {
-      return { top, bottom };
+      return { cut, top, bottom };
     }
   }
   return null;
 }
 
-function splitVerticalTierZones(boxes: OcrRawBox[], medianThick: number, depth = 0): OcrRawBox[][] {
-  if (boxes.length <= 1 || depth >= 6) return [boxes];
-  const tierSplit = findVerticalTwoTierCut(boxes, medianThick);
-  if (!tierSplit) return [boxes];
-  return [
-    ...splitVerticalTierZones(tierSplit.top, medianThick, depth + 1),
-    ...splitVerticalTierZones(tierSplit.bottom, medianThick, depth + 1),
-  ];
+type MacroZoneNode =
+  | { kind: 'leaf'; zoneIndex: number }
+  | {
+      kind: 'split';
+      axis: 'x' | 'y';
+      cut: number;
+      reverse: boolean;
+      first: MacroZoneNode;
+      second: MacroZoneNode;
+    };
+
+function classifyPointZone(node: MacroZoneNode, cx: number, cy: number): number {
+  let cur = node;
+  while (cur.kind === 'split') {
+    const coord = cur.axis === 'x' ? cx : cy;
+    const goFirst = cur.reverse ? coord >= cur.cut : coord < cur.cut;
+    cur = goFirst ? cur.first : cur.second;
+  }
+  return cur.zoneIndex;
 }
 
-function splitMacroZones(
+function splitMacroZonesWithTree(
   boxes: readonly OcrRawBox[],
   vertical: boolean,
   medianThick: number,
   pageDims?: { width: number; height: number },
-): OcrRawBox[][] {
-  if (boxes.length === 0) return [];
+): { zones: OcrRawBox[][]; tree: MacroZoneNode; hasSpreadSplit: boolean } {
+  const zones: OcrRawBox[][] = [];
+  const makeLeaf = (subset: OcrRawBox[]): MacroZoneNode => {
+    const zoneIndex = zones.length;
+    zones.push(subset);
+    return { kind: 'leaf', zoneIndex };
+  };
+
+  if (boxes.length === 0) {
+    return { zones: [], tree: { kind: 'leaf', zoneIndex: 0 }, hasSpreadSplit: false };
+  }
+
+  const buildVerticalTiers = (subset: OcrRawBox[], depth: number): MacroZoneNode => {
+    if (subset.length <= 1 || depth >= 6) return makeLeaf(subset);
+    const tierSplit = findVerticalTwoTierCut(subset, medianThick);
+    if (!tierSplit) return makeLeaf(subset);
+    const first = buildVerticalTiers(tierSplit.top, depth + 1);
+    const second = buildVerticalTiers(tierSplit.bottom, depth + 1);
+    return { kind: 'split', axis: 'y', cut: tierSplit.cut, reverse: false, first, second };
+  };
+
   const all = [...boxes];
 
   // Spread split (見開き): landscape page with a clean central vertical gutter.
@@ -345,15 +375,30 @@ function splitMacroZones(
       const right = all.filter(b => b.x + b.width / 2 >= gutter.cut);
       const left = all.filter(b => b.x + b.width / 2 < gutter.cut);
       if (right.length > 0 && left.length > 0) {
-        const halves = vertical ? [right, left] : [left, right];
-        return halves.flatMap(half =>
-          vertical ? splitVerticalTierZones(half, medianThick) : [half],
-        );
+        const firstHalf = vertical ? right : left;
+        const secondHalf = vertical ? left : right;
+        const first = vertical ? buildVerticalTiers(firstHalf, 0) : makeLeaf(firstHalf);
+        const second = vertical ? buildVerticalTiers(secondHalf, 0) : makeLeaf(secondHalf);
+        return {
+          zones,
+          tree: { kind: 'split', axis: 'x', cut: gutter.cut, reverse: vertical, first, second },
+          hasSpreadSplit: true,
+        };
       }
     }
   }
 
-  return vertical ? splitVerticalTierZones(all, medianThick) : [all];
+  const tree = vertical ? buildVerticalTiers(all, 0) : makeLeaf(all);
+  return { zones, tree, hasSpreadSplit: false };
+}
+
+function splitMacroZones(
+  boxes: readonly OcrRawBox[],
+  vertical: boolean,
+  medianThick: number,
+  pageDims?: { width: number; height: number },
+): OcrRawBox[][] {
+  return splitMacroZonesWithTree(boxes, vertical, medianThick, pageDims).zones;
 }
 
 function sortBlockBoxes(boxes: OcrRawBox[], vertical: boolean, medianThick: number): OcrRawBox[] {
@@ -633,7 +678,7 @@ interface AssembledParagraph {
   text: string;
   startPageIndex: number;
   endPageIndex: number;
-  pageAnchor: Map<number, { box: OcrRawBox; vertical: boolean }>;
+  pageAnchor: Map<number, { box: OcrRawBox; vertical: boolean; zoneIndex: number }>;
   chapter?: { title: string; level: number; page: number };
 }
 
@@ -645,12 +690,23 @@ interface OutputItem {
   chapter?: { title: string; level: number; page: number };
 }
 
+interface PageZoneMeta {
+  tree: MacroZoneNode;
+  hasSpreadSplit: boolean;
+  pageDims?: { width: number; height: number };
+}
+
 function isFigureBeforeParagraph(
   fig: OcrEmbeddedImage,
+  figZone: number,
   paraBox: OcrRawBox,
+  paraZone: number,
   vertical: boolean,
+  zoneMeta?: PageZoneMeta,
 ): boolean {
+  if (figZone !== paraZone) return figZone < paraZone;
   if (fig.fullPage || fig.x === undefined || fig.y === undefined) return true;
+
   const figW = fig.width ?? 0;
   const figH = fig.height ?? 0;
   const figCX = fig.x + figW / 2;
@@ -659,22 +715,37 @@ function isFigureBeforeParagraph(
   const paraCY = paraBox.y + paraBox.height / 2;
 
   if (!vertical) {
+    // Handle one-sided-text landscape spreads where text only exists on one half-page.
+    if (
+      zoneMeta &&
+      !zoneMeta.hasSpreadSplit &&
+      zoneMeta.pageDims &&
+      zoneMeta.pageDims.width > zoneMeta.pageDims.height * 1.15
+    ) {
+      const midX = zoneMeta.pageDims.width / 2;
+      const figOnLeft = fig.x + figW <= midX;
+      const figOnRight = fig.x >= midX;
+      const paraOnLeft = paraBox.x + paraBox.width <= midX;
+      const paraOnRight = paraBox.x >= midX;
+      if (figOnLeft && paraOnRight) return true;
+      if (figOnRight && paraOnLeft) return false;
+    }
     return figCY < paraCY;
   }
 
-  // Vertical: strictly below means after (e.g. lower tier of 二段組).
-  const paraBottom = paraBox.y + paraBox.height;
-  if (fig.y >= paraBottom) return false;
-  // Strictly above means before (e.g. upper banner or same-column top illustration).
-  const figBottom = fig.y + figH;
-  if (figBottom <= paraBox.y) return true;
-  // Overlapping vertically: right-to-left across columns, top-to-bottom within same X band.
-  if (figCX > paraCX) return true;
+  // Within a single-tier vertical zone: prefer right-to-left X order unless X ranges overlap.
   const xOverlap = Math.min(fig.x + figW, paraBox.x + paraBox.width) - Math.max(fig.x, paraBox.x);
-  return xOverlap > 0 && figCY < paraCY;
+  if (xOverlap > 0) {
+    return figCY < paraCY;
+  }
+  return figCX > paraCX;
 }
 
-function sortPageImages(images: readonly OcrEmbeddedImage[], vertical: boolean): OcrEmbeddedImage[] {
+function sortPageImages(
+  images: readonly OcrEmbeddedImage[],
+  vertical: boolean,
+  zoneMeta?: PageZoneMeta,
+): OcrEmbeddedImage[] {
   return [...images].sort((a, b) => {
     const aFull = Boolean(a.fullPage || a.x === undefined || a.y === undefined);
     const bFull = Boolean(b.fullPage || b.x === undefined || b.y === undefined);
@@ -690,12 +761,20 @@ function sortPageImages(images: readonly OcrEmbeddedImage[], vertical: boolean):
     const bw = b.width ?? 0;
     const bh = b.height ?? 0;
 
+    if (zoneMeta) {
+      const aZone = classifyPointZone(zoneMeta.tree, ax + aw / 2, ay + ah / 2);
+      const bZone = classifyPointZone(zoneMeta.tree, bx + bw / 2, by + bh / 2);
+      if (aZone !== bZone) return aZone - bZone;
+    }
+
     if (!vertical) {
       return (ay + ah / 2) - (by + bh / 2) || (ax + aw / 2) - (bx + bw / 2);
     }
 
-    if (ay + ah <= by) return -1;
-    if (by + bh <= ay) return 1;
+    const xOverlap = Math.min(ax + aw, bx + bw) - Math.max(ax, bx);
+    if (xOverlap > 0) {
+      return (ay + ah / 2) - (by + bh / 2);
+    }
     return (bx + bw / 2) - (ax + aw / 2) || (ay + ah / 2) - (by + bh / 2);
   });
 }
@@ -779,6 +858,7 @@ export function reconstructOcrDocument(
 
   // Assemble ordered lines per page macro-zone (spread half / 二段組 tier) with collinear fragment merging.
   const orderedLines: OrderedOcrLine[] = [];
+  const pageZoneMetas = new Map<number, PageZoneMeta>();
   for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
     const page = pages[pageIndex];
     const vertical = pageDirections[pageIndex];
@@ -794,7 +874,13 @@ export function reconstructOcrDocument(
         ? { width: page.pageWidth, height: page.pageHeight }
         : undefined;
 
-    const rawZones = splitMacroZones(boxes, vertical, pageBodyThick, pageDims);
+    const { zones: rawZones, tree, hasSpreadSplit } = splitMacroZonesWithTree(
+      boxes,
+      vertical,
+      pageBodyThick,
+      pageDims,
+    );
+    pageZoneMetas.set(pageIndex, { tree, hasSpreadSplit, pageDims });
 
     for (let zoneIndex = 0; zoneIndex < rawZones.length; zoneIndex += 1) {
       const orderedZone = xyCutRecursive(rawZones[zoneIndex], vertical, pageBodyThick, 0);
@@ -920,8 +1006,12 @@ export function reconstructOcrDocument(
     }
 
     if (startNew) {
-      const pageAnchor = new Map<number, { box: OcrRawBox; vertical: boolean }>();
-      pageAnchor.set(line.pageIndex, { box: line.box, vertical: line.vertical });
+      const pageAnchor = new Map<number, { box: OcrRawBox; vertical: boolean; zoneIndex: number }>();
+      pageAnchor.set(line.pageIndex, {
+        box: line.box,
+        vertical: line.vertical,
+        zoneIndex: line.zoneIndex,
+      });
       assembledParas.push({
         text: line.text,
         startPageIndex: line.pageIndex,
@@ -943,7 +1033,11 @@ export function reconstructOcrDocument(
       target.text = target.text + sep + line.text;
       target.endPageIndex = line.pageIndex;
       if (!target.pageAnchor.has(line.pageIndex)) {
-        target.pageAnchor.set(line.pageIndex, { box: line.box, vertical: line.vertical });
+        target.pageAnchor.set(line.pageIndex, {
+          box: line.box,
+          vertical: line.vertical,
+          zoneIndex: line.zoneIndex,
+        });
       }
     }
     prev = line;
@@ -971,7 +1065,8 @@ export function reconstructOcrDocument(
       const rawImgs = imagesByPage.get(pageIndex);
       if (!rawImgs || rawImgs.length === 0) continue;
       const vertical = pageDirections[pageIndex] ?? false;
-      const pageImgs = sortPageImages(rawImgs, vertical);
+      const zoneMeta = pageZoneMetas.get(pageIndex);
+      const pageImgs = sortPageImages(rawImgs, vertical, zoneMeta);
 
       for (const img of pageImgs) {
         const imgItem: OutputItem = {
@@ -990,12 +1085,29 @@ export function reconstructOcrDocument(
             insertIdx = outputItems.findIndex(item => item.startPageIndex > pageIndex);
           }
         } else {
+          const figZone = zoneMeta
+            ? classifyPointZone(
+                zoneMeta.tree,
+                img.x! + (img.width ?? 0) / 2,
+                img.y! + (img.height ?? 0) / 2,
+              )
+            : 0;
           // Inline figure: place before the first paragraph starting on this page that comes after the figure.
           for (let i = 0; i < outputItems.length; i += 1) {
             const item = outputItems[i];
             if (!item.para || item.startPageIndex !== pageIndex) continue;
             const anchor = item.para.pageAnchor.get(pageIndex);
-            if (anchor && isFigureBeforeParagraph(img, anchor.box, anchor.vertical)) {
+            if (
+              anchor &&
+              isFigureBeforeParagraph(
+                img,
+                figZone,
+                anchor.box,
+                anchor.zoneIndex,
+                anchor.vertical,
+                zoneMeta,
+              )
+            ) {
               insertIdx = i;
               break;
             }
