@@ -73,6 +73,7 @@ function toTransferableBuffer(rgba: Uint8ClampedArray, transfer?: boolean): Arra
 export class OcrWorkerClient {
   private worker: Worker | null = null;
   private readyPromise: Promise<void> | null = null;
+  private readyReject: ((error: unknown) => void) | null = null;
   private tasks = new Map<number, PendingTask>();
   private sequence = 0;
   private backend: OcrWorkerBackendKind | null = null;
@@ -95,24 +96,33 @@ export class OcrWorkerClient {
   private ensureWorker(): Promise<void> {
     if (this.readyPromise) return this.readyPromise;
     this.readyPromise = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const rejectReady = (error: unknown) => {
+        if (!settled) {
+          settled = true;
+          this.readyReject = null;
+          reject(error);
+        }
+      };
+      this.readyReject = rejectReady;
+
       try {
         const worker = new Worker(new URL('../workers/ocr.worker.ts', import.meta.url));
         this.worker = worker;
-        let settled = false;
 
         worker.onmessage = (event: MessageEvent<OcrWorkerResponse>) => {
           const msg = event.data;
           if (msg.type === 'READY') {
             if (!settled) {
-              settled = true;
               if (msg.status === 'ready') {
+                settled = true;
+                this.readyReject = null;
                 this.backend = msg.backend ?? 'wasm-st';
                 this.numThreads = msg.numThreads ?? 1;
                 resolve();
               } else {
                 const err = new Error(msg.error || 'OCR worker initialization failed');
                 this.resetWorker(err);
-                reject(err);
               }
             }
             return;
@@ -141,19 +151,11 @@ export class OcrWorkerClient {
         worker.onerror = event => {
           event.preventDefault();
           const err = new Error('本地 OCR 线程异常退出');
-          if (!settled) {
-            settled = true;
-            reject(err);
-          }
           this.resetWorker(err);
         };
 
         worker.onmessageerror = () => {
           const err = new Error('无法读取 OCR 线程消息');
-          if (!settled) {
-            settled = true;
-            reject(err);
-          }
           this.resetWorker(err);
         };
 
@@ -165,19 +167,23 @@ export class OcrWorkerClient {
         };
         worker.postMessage(initReq);
       } catch (error) {
-        this.readyPromise = null;
-        reject(error);
+        this.resetWorker(error);
       }
     });
     return this.readyPromise;
   }
 
   private resetWorker(error: unknown) {
+    const pendingReadyReject = this.readyReject;
+    this.readyReject = null;
     this.worker?.terminate();
     this.worker = null;
     this.readyPromise = null;
     this.backend = null;
     this.numThreads = 1;
+    if (pendingReadyReject) {
+      pendingReadyReject(error);
+    }
     for (const task of this.tasks.values()) {
       task.cleanup();
       task.reject(error);
@@ -230,7 +236,13 @@ export class OcrWorkerClient {
         height,
         filterRuby: options.filterRuby ?? true,
       };
-      worker.postMessage(req, [buffer]);
+      try {
+        worker.postMessage(req, [buffer]);
+      } catch (error) {
+        this.tasks.delete(taskId);
+        cleanup();
+        reject(error);
+      }
     });
   }
 
@@ -287,7 +299,13 @@ export class OcrWorkerClient {
         pages: payloadPages,
         filterRuby: options.filterRuby ?? true,
       };
-      worker.postMessage(req, transferables);
+      try {
+        worker.postMessage(req, transferables);
+      } catch (error) {
+        this.tasks.delete(taskId);
+        cleanup();
+        reject(error);
+      }
     });
   }
 
@@ -320,6 +338,18 @@ export class OcrWorkerClient {
     const firstHalf = pages.slice(0, mid);
     const secondHalf = pages.slice(mid);
 
+    // Link a batch-scoped AbortController so if either worker rejects/crashes,
+    // the sibling worker receives CANCEL immediately instead of running orphaned work.
+    const batchAbort = new AbortController();
+    const forwardAbort = () => batchAbort.abort();
+    if (options.signal) {
+      if (options.signal.aborted) {
+        batchAbort.abort();
+      } else {
+        options.signal.addEventListener('abort', forwardAbort, { once: true });
+      }
+    }
+
     let progressA: OcrProgress | null = null;
     let progressB: OcrProgress | null = null;
     const emitCombinedProgress = () => {
@@ -333,28 +363,44 @@ export class OcrWorkerClient {
       options.onProgress({ stage, current, total });
     };
 
-    const [resultsA, resultsB] = await Promise.all([
-      this.recognizeBatchOnSelf(firstHalf, {
-        ...options,
-        onProgress: options.onProgress
-          ? p => {
-              progressA = p;
-              emitCombinedProgress();
-            }
-          : undefined,
-      }),
-      secondary.recognizeBatchOnSelf(secondHalf, {
-        ...options,
-        onProgress: options.onProgress
-          ? p => {
-              progressB = p;
-              emitCombinedProgress();
-            }
-          : undefined,
-      }),
-    ]);
+    try {
+      const runHalf = (fn: () => Promise<OcrPageResult[]>) =>
+        fn().catch(err => {
+          batchAbort.abort();
+          throw err;
+        });
 
-    return [...resultsA, ...resultsB];
+      const [resultsA, resultsB] = await Promise.all([
+        runHalf(() =>
+          this.recognizeBatchOnSelf(firstHalf, {
+            ...options,
+            signal: batchAbort.signal,
+            onProgress: options.onProgress
+              ? p => {
+                  progressA = p;
+                  emitCombinedProgress();
+                }
+              : undefined,
+          }),
+        ),
+        runHalf(() =>
+          secondary.recognizeBatchOnSelf(secondHalf, {
+            ...options,
+            signal: batchAbort.signal,
+            onProgress: options.onProgress
+              ? p => {
+                  progressB = p;
+                  emitCombinedProgress();
+                }
+              : undefined,
+          }),
+        ),
+      ]);
+
+      return [...resultsA, ...resultsB];
+    } finally {
+      options.signal?.removeEventListener('abort', forwardAbort);
+    }
   }
 
   release(): void {

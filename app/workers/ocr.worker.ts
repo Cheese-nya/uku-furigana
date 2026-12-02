@@ -58,8 +58,14 @@ let initPromise: Promise<void> | null = null;
 
 const activeSessions = new Map<OcrModelKey, ManagedSession>();
 const cancelledTasks = new Set<number>();
+let workQueue: Promise<void> = Promise.resolve();
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
+let idleGeneration = 0;
 const IDLE_RELEASE_MS = 60_000;
+
+function enqueueWork(fn: () => Promise<void>): void {
+  workQueue = workQueue.then(fn, fn);
+}
 
 const TIER_DIMS: Record<ParseqTier, [number, number]> = {
   parseq30: [256, 24],
@@ -68,6 +74,7 @@ const TIER_DIMS: Record<ParseqTier, [number, number]> = {
 };
 
 function clearIdleTimer() {
+  idleGeneration += 1;
   if (idleTimer !== null) {
     clearTimeout(idleTimer);
     idleTimer = null;
@@ -76,8 +83,13 @@ function clearIdleTimer() {
 
 function scheduleIdleRelease() {
   clearIdleTimer();
+  const gen = idleGeneration;
   idleTimer = setTimeout(() => {
-    void releaseAllSessions();
+    idleTimer = null;
+    enqueueWork(async () => {
+      if (gen !== idleGeneration) return;
+      await releaseAllSessions();
+    });
   }, IDLE_RELEASE_MS);
 }
 
@@ -209,10 +221,13 @@ async function getManagedSession(key: OcrModelKey): Promise<ManagedSession> {
     activeSessions.set(key, managed);
     return managed;
   } catch (wasmErr) {
-    // If the webgpu/asyncify module failed to initialize even on WASM EP, switch cleanly to the pure WASM build.
+    // If the webgpu/asyncify module failed to initialize even on WASM EP, switch cleanly to the pure WASM build
+    // and release every session from the old ORT module so sessions and tensors never mix across modules.
     if (webgpuSupported) {
       webgpuSupported = false;
-      await disableWebGpuAndResetSessions();
+      webgpuDisabled = true;
+      activeBackend = resolveWasmBackendKind();
+      await releaseAllSessions();
       ort = await loadWasmOnlyOrt();
       const session = await ort.InferenceSession.create(new Uint8Array(bytes), {
         executionProviders: ['wasm'],
@@ -463,156 +478,163 @@ async function runStageBatchedPages(
 
   let totalLines = 0;
 
-  // Stage 1: DEIM across all pages in the batch (loaded once). Immediately crop line strips
-  // and release full-page RGBA buffers so peak memory stays bounded even for multi-page batches.
-  send({ type: 'PROGRESS', taskId, progress: { stage: 'detect', current: 0, total: pageCount } });
-  for (let p = 0; p < pageCount; p += 1) {
-    if (cancelledTasks.has(taskId)) return null;
-    const page = pages[p];
-    if (!page) continue;
-    const { pageIndex, width, height } = page;
-    let rgba: Uint8ClampedArray | null = new Uint8ClampedArray(page.rgbaBuffer);
-    // Drop the caller's payload reference right away so only `rgba` keeps it alive during DEIM + cropping.
-    pages[p] = null;
+  try {
+    // Stage 1: DEIM across all pages in the batch (loaded once). Immediately crop line strips
+    // and release full-page RGBA buffers so peak memory stays bounded even for multi-page batches.
+    send({ type: 'PROGRESS', taskId, progress: { stage: 'detect', current: 0, total: pageCount } });
+    for (let p = 0; p < pageCount; p += 1) {
+      if (cancelledTasks.has(taskId)) return null;
+      const page = pages[p];
+      if (!page) continue;
+      const { pageIndex, width, height } = page;
+      let rgba: Uint8ClampedArray | null = new Uint8ClampedArray(page.rgbaBuffer);
+      // Drop the caller's payload reference right away so only `rgba` keeps it alive during DEIM + cropping.
+      pages[p] = null;
 
-    const detections = await runDeimOnPage(rgba, width, height, cfg.classes);
-    if (cancelledTasks.has(taskId)) {
-      rgba = null;
-      return null;
-    }
+      const detections = await runDeimOnPage(rgba, width, height, cfg.classes);
+      if (cancelledTasks.has(taskId)) {
+        rgba = null;
+        return null;
+      }
 
-    const figures = extractFigureBoxes(detections);
-    const pageVertical = detectDeimPageVertical(detections);
-    const textDetections = detections.filter(det => {
-      if (!isRecognizableRole(det.role)) return false;
-      if (filterRuby && (det.role === 'ruby' || det.role === 'ad')) return false;
-      return true;
-    });
-
-    pageStates[p] = {
-      pageIndex,
-      pageWidth: width,
-      pageHeight: height,
-      figures,
-      resultsByIndex: new Array<OcrRawBox | null>(textDetections.length).fill(null),
-    };
-
-    for (let idx = 0; idx < textDetections.length; idx += 1) {
-      const det = textDetections[idx];
-      const crop = extractLineCropRgba(rgba, width, height, det.box, { padBox: true, pageVertical });
-      const tier = routeParseqTier(det.predCharCount);
-      tierQueues[tier].push({
-        pageSlot: p,
-        lineIdx: idx,
-        det,
-        crop,
-        pageVertical,
+      const figures = extractFigureBoxes(detections);
+      const pageVertical = detectDeimPageVertical(detections);
+      const textDetections = detections.filter(det => {
+        if (!isRecognizableRole(det.role)) return false;
+        if (filterRuby && (det.role === 'ruby' || det.role === 'ad')) return false;
+        return true;
       });
+
+      pageStates[p] = {
+        pageIndex,
+        pageWidth: width,
+        pageHeight: height,
+        figures,
+        resultsByIndex: new Array<OcrRawBox | null>(textDetections.length).fill(null),
+      };
+
+      for (let idx = 0; idx < textDetections.length; idx += 1) {
+        const det = textDetections[idx];
+        const crop = extractLineCropRgba(rgba, width, height, det.box, { padBox: true, pageVertical });
+        const tier = routeParseqTier(det.predCharCount);
+        tierQueues[tier].push({
+          pageSlot: p,
+          lineIdx: idx,
+          det,
+          crop,
+          pageVertical,
+        });
+      }
+      totalLines += textDetections.length;
+
+      // Release full-page 14MB RGBA buffer immediately after extracting compact line crops.
+      rgba = null;
+      send({ type: 'PROGRESS', taskId, progress: { stage: 'detect', current: p + 1, total: pageCount } });
     }
-    totalLines += textDetections.length;
 
-    // Release full-page 14MB RGBA buffer immediately after extracting compact line crops.
-    rgba = null;
-    send({ type: 'PROGRESS', taskId, progress: { stage: 'detect', current: p + 1, total: pageCount } });
-  }
+    if (lowMemoryMode) {
+      await releaseSession('deim');
+    }
+    if (cancelledTasks.has(taskId)) return null;
 
-  if (lowMemoryMode) {
-    await releaseSession('deim');
-  }
-  if (cancelledTasks.has(taskId)) return null;
+    send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: 0, total: totalLines } });
+    let completed = 0;
 
-  send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: 0, total: totalLines } });
-  let completed = 0;
+    // Stage 2: PARSeq30 across all queued crops in the batch.
+    if (tierQueues.parseq30.length > 0 && !cancelledTasks.has(taskId)) {
+      for (const item of tierQueues.parseq30) {
+        if (cancelledTasks.has(taskId)) return null;
+        const crop = item.crop;
+        if (!crop) continue;
+        const rec = await runParseqOnCrop(
+          'parseq30',
+          crop.rgba,
+          crop.width,
+          crop.height,
+          [0, 0, crop.width, crop.height],
+          cfg.charset,
+          item.pageVertical,
+          false,
+        );
+        if (rec.rawLength >= 25) {
+          tierQueues.parseq50.push(item);
+        } else {
+          pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = detectionToRawBox(item.det, rec.text, rec.confidence);
+          item.crop = null;
+          completed += 1;
+          send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
+        }
+      }
+      tierQueues.parseq30.length = 0;
+      if (lowMemoryMode) await releaseSession('parseq30');
+    }
 
-  // Stage 2: PARSeq30 across all queued crops in the batch.
-  if (tierQueues.parseq30.length > 0 && !cancelledTasks.has(taskId)) {
-    for (const item of tierQueues.parseq30) {
-      if (cancelledTasks.has(taskId)) return null;
-      const crop = item.crop;
-      if (!crop) continue;
-      const rec = await runParseqOnCrop(
-        'parseq30',
-        crop.rgba,
-        crop.width,
-        crop.height,
-        [0, 0, crop.width, crop.height],
-        cfg.charset,
-        item.pageVertical,
-        false,
-      );
-      if (rec.rawLength >= 25) {
-        tierQueues.parseq50.push(item);
-      } else {
+    // Stage 3: PARSeq50 across all queued + cascaded crops in the batch.
+    if (tierQueues.parseq50.length > 0 && !cancelledTasks.has(taskId)) {
+      for (const item of tierQueues.parseq50) {
+        if (cancelledTasks.has(taskId)) return null;
+        const crop = item.crop;
+        if (!crop) continue;
+        const rec = await runParseqOnCrop(
+          'parseq50',
+          crop.rgba,
+          crop.width,
+          crop.height,
+          [0, 0, crop.width, crop.height],
+          cfg.charset,
+          item.pageVertical,
+          false,
+        );
+        if (rec.rawLength >= 45) {
+          tierQueues.parseq100.push(item);
+        } else {
+          pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = detectionToRawBox(item.det, rec.text, rec.confidence);
+          item.crop = null;
+          completed += 1;
+          send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
+        }
+      }
+      tierQueues.parseq50.length = 0;
+      if (lowMemoryMode) await releaseSession('parseq50');
+    }
+
+    // Stage 4: PARSeq100 across all queued + cascaded crops, with horizontal & vertical >= 98 split.
+    if (tierQueues.parseq100.length > 0 && !cancelledTasks.has(taskId)) {
+      for (const item of tierQueues.parseq100) {
+        if (cancelledTasks.has(taskId)) return null;
+        const crop = item.crop;
+        if (!crop) continue;
+        const rec = await runParseq100WithSplit(crop, item.pageVertical, cfg.charset);
         pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = detectionToRawBox(item.det, rec.text, rec.confidence);
         item.crop = null;
         completed += 1;
         send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
       }
+      tierQueues.parseq100.length = 0;
+      if (lowMemoryMode) await releaseSession('parseq100');
     }
-    tierQueues.parseq30.length = 0;
-    if (lowMemoryMode) await releaseSession('parseq30');
-  }
 
-  // Stage 3: PARSeq50 across all queued + cascaded crops in the batch.
-  if (tierQueues.parseq50.length > 0 && !cancelledTasks.has(taskId)) {
-    for (const item of tierQueues.parseq50) {
-      if (cancelledTasks.has(taskId)) return null;
-      const crop = item.crop;
-      if (!crop) continue;
-      const rec = await runParseqOnCrop(
-        'parseq50',
-        crop.rgba,
-        crop.width,
-        crop.height,
-        [0, 0, crop.width, crop.height],
-        cfg.charset,
-        item.pageVertical,
-        false,
-      );
-      if (rec.rawLength >= 45) {
-        tierQueues.parseq100.push(item);
-      } else {
-        pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = detectionToRawBox(item.det, rec.text, rec.confidence);
-        item.crop = null;
-        completed += 1;
-        send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
-      }
+    if (cancelledTasks.has(taskId)) return null;
+
+    const totalElapsedMs = Math.round(performance.now() - start);
+    const perPageElapsedMs = Math.round(totalElapsedMs / pageCount);
+    return pageStates.map(state => ({
+      pageIndex: state.pageIndex,
+      pageWidth: state.pageWidth,
+      pageHeight: state.pageHeight,
+      boxes: state.resultsByIndex.filter((b): b is OcrRawBox => b !== null && b.text.trim().length > 0),
+      figures: state.figures,
+      engineUsed: 'ndlocr-lite',
+      elapsedMs: perPageElapsedMs,
+      warnings: [],
+    }));
+  } finally {
+    if (lowMemoryMode && activeSessions.size > 0) {
+      await releaseAllSessions();
+    } else if (activeSessions.size > 0) {
+      scheduleIdleRelease();
     }
-    tierQueues.parseq50.length = 0;
-    if (lowMemoryMode) await releaseSession('parseq50');
   }
-
-  // Stage 4: PARSeq100 across all queued + cascaded crops, with horizontal & vertical >= 98 split.
-  if (tierQueues.parseq100.length > 0 && !cancelledTasks.has(taskId)) {
-    for (const item of tierQueues.parseq100) {
-      if (cancelledTasks.has(taskId)) return null;
-      const crop = item.crop;
-      if (!crop) continue;
-      const rec = await runParseq100WithSplit(crop, item.pageVertical, cfg.charset);
-      pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = detectionToRawBox(item.det, rec.text, rec.confidence);
-      item.crop = null;
-      completed += 1;
-      send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
-    }
-    tierQueues.parseq100.length = 0;
-    if (lowMemoryMode) await releaseSession('parseq100');
-  }
-
-  if (cancelledTasks.has(taskId)) return null;
-  scheduleIdleRelease();
-
-  const totalElapsedMs = Math.round(performance.now() - start);
-  const perPageElapsedMs = Math.round(totalElapsedMs / pageCount);
-  return pageStates.map(state => ({
-    pageIndex: state.pageIndex,
-    pageWidth: state.pageWidth,
-    pageHeight: state.pageHeight,
-    boxes: state.resultsByIndex.filter((b): b is OcrRawBox => b !== null && b.text.trim().length > 0),
-    figures: state.figures,
-    engineUsed: 'ndlocr-lite',
-    elapsedMs: perPageElapsedMs,
-    warnings: [],
-  }));
 }
 
 async function handleRecognize(request: Extract<OcrWorkerRequest, { type: 'RECOGNIZE' }>) {
@@ -658,94 +680,104 @@ async function handleRecognizeBatch(request: Extract<OcrWorkerRequest, { type: '
   });
 }
 
-onmessage = async (event: MessageEvent<OcrWorkerRequest>) => {
+onmessage = (event: MessageEvent<OcrWorkerRequest>) => {
   const req = event.data;
-  if (req.type === 'INIT') {
-    modelBaseUrl = req.modelBaseUrl;
-    ortBaseUrl = req.ortBaseUrl;
-    lowMemoryMode = req.lowMemory;
-    webgpuDisabled = false;
-    configuredThreads = resolveWasmNumThreads();
 
-    initPromise = (async () => {
-      webgpuSupported = await probeWebGpu();
-      if (webgpuSupported) {
-        try {
-          ort = (await import('onnxruntime-web/webgpu')) as unknown as OrtModule;
-          configureOrtEnv(ort);
-          activeBackend = 'webgpu';
-        } catch {
-          webgpuSupported = false;
-          webgpuDisabled = true;
-          ort = await loadWasmOnlyOrt();
-          activeBackend = resolveWasmBackendKind();
-        }
-      } else {
-        ort = await loadWasmOnlyOrt();
-        activeBackend = resolveWasmBackendKind();
-      }
-      store = new OcrModelStore();
-      configData = await store.loadConfig(modelBaseUrl);
-    })();
-
-    try {
-      await initPromise;
-      send({
-        type: 'READY',
-        status: 'ready',
-        backend: activeBackend,
-        numThreads: configuredThreads,
-      });
-    } catch (error) {
-      send({
-        type: 'READY',
-        status: 'error',
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-    return;
-  }
-
+  // CANCEL must be recorded immediately outside the workQueue so an in-flight task observes it ASAP.
   if (req.type === 'CANCEL') {
     cancelledTasks.add(req.taskId);
     return;
   }
 
+  if (req.type === 'INIT') {
+    enqueueWork(async () => {
+      modelBaseUrl = req.modelBaseUrl;
+      ortBaseUrl = req.ortBaseUrl;
+      lowMemoryMode = req.lowMemory;
+      webgpuDisabled = false;
+      configuredThreads = resolveWasmNumThreads();
+
+      initPromise = (async () => {
+        webgpuSupported = await probeWebGpu();
+        if (webgpuSupported) {
+          try {
+            ort = (await import('onnxruntime-web/webgpu')) as unknown as OrtModule;
+            configureOrtEnv(ort);
+            activeBackend = 'webgpu';
+          } catch {
+            webgpuSupported = false;
+            webgpuDisabled = true;
+            ort = await loadWasmOnlyOrt();
+            activeBackend = resolveWasmBackendKind();
+          }
+        } else {
+          ort = await loadWasmOnlyOrt();
+          activeBackend = resolveWasmBackendKind();
+        }
+        store = new OcrModelStore();
+        configData = await store.loadConfig(modelBaseUrl);
+      })();
+
+      try {
+        await initPromise;
+        send({
+          type: 'READY',
+          status: 'ready',
+          backend: activeBackend,
+          numThreads: configuredThreads,
+        });
+      } catch (error) {
+        send({
+          type: 'READY',
+          status: 'error',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+    return;
+  }
+
   if (req.type === 'RELEASE') {
-    await releaseAllSessions();
+    enqueueWork(async () => {
+      await releaseAllSessions();
+    });
     return;
   }
 
   if (req.type === 'RECOGNIZE') {
-    try {
-      await handleRecognize(req);
-    } catch (error) {
-      if (!cancelledTasks.has(req.taskId)) {
-        send({
-          type: 'ERROR',
-          taskId: req.taskId,
-          error: error instanceof Error ? error.message : String(error),
-        });
+    enqueueWork(async () => {
+      try {
+        await handleRecognize(req);
+      } catch (error) {
+        if (!cancelledTasks.has(req.taskId)) {
+          send({
+            type: 'ERROR',
+            taskId: req.taskId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        cancelledTasks.delete(req.taskId);
       }
-    } finally {
-      cancelledTasks.delete(req.taskId);
-    }
+    });
     return;
   }
 
   if (req.type === 'RECOGNIZE_BATCH') {
-    try {
-      await handleRecognizeBatch(req);
-    } catch (error) {
-      if (!cancelledTasks.has(req.taskId)) {
-        send({
-          type: 'ERROR',
-          taskId: req.taskId,
-          error: error instanceof Error ? error.message : String(error),
-        });
+    enqueueWork(async () => {
+      try {
+        await handleRecognizeBatch(req);
+      } catch (error) {
+        if (!cancelledTasks.has(req.taskId)) {
+          send({
+            type: 'ERROR',
+            taskId: req.taskId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        cancelledTasks.delete(req.taskId);
       }
-    } finally {
-      cancelledTasks.delete(req.taskId);
-    }
+    });
   }
 };
