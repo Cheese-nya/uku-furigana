@@ -170,6 +170,13 @@ def start_http_server(web_dir, port, ready_event, pixiv_session=None):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=web_dir, **kwargs)
 
+        def end_headers(self):
+            # Unlock SharedArrayBuffer and multi-threaded WASM SIMD for NDLOCR-Lite.
+            self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
+            self.send_header('Cross-Origin-Embedder-Policy', 'credentialless')
+            self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+            super().end_headers()
+
         def log_message(self, format, *args):
             pass  # Suppress HTTP request logs
 

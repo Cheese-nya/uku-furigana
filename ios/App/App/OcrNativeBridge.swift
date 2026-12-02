@@ -114,8 +114,11 @@ final class OcrNativeBridge: NSObject, WKScriptMessageHandler {
         let width = Double(cgImage.width)
         let height = Double(cgImage.height)
         let request = VNRecognizeTextRequest()
+        if #available(iOS 16.0, *) {
+            request.revision = VNRecognizeTextRequestRevision3
+        }
         request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["ja-JP", "zh-Hans", "en-US"]
+        request.recognitionLanguages = ["ja-JP", "en-US"]
         request.usesLanguageCorrection = true
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])

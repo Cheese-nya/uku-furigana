@@ -61,8 +61,14 @@ def recognize_image_bytes(image_bytes):
             return 400, {'ok': False, 'error': 'invalid-image-dimensions'}
 
         request = Vision.VNRecognizeTextRequest.alloc().init()
+        revision3 = getattr(Vision, 'VNRecognizeTextRequestRevision3', None)
+        if revision3 is not None:
+            try:
+                request.setRevision_(revision3)
+            except Exception:
+                pass
         request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
-        request.setRecognitionLanguages_(['ja-JP', 'zh-Hans', 'en-US'])
+        request.setRecognitionLanguages_(['ja-JP', 'en-US'])
         request.setUsesLanguageCorrection_(True)
 
         handler = Vision.VNImageRequestHandler.alloc().initWithCIImage_options_(ci_image, {})
