@@ -5,6 +5,7 @@ import { loadTypescript } from './loadTypescript.mjs';
 const {
   deduplicateOcrLines,
   detectPageWritingMode,
+  extractGeometricRubyBoxes,
   filterRubyBoxes,
   mergeCollinearFragments,
   normalizeOcrText,
@@ -557,4 +558,17 @@ test('OCR glyph edges follow the printed gap in horizontal and vertical scans', 
     assert.ok(edges[1] >= 25 / 60 && edges[1] < 29 / 60);
     assert.deepEqual(result.boxes[0].inkAcross, [4 / 16, 12 / 16]);
   }
+});
+
+test('extractGeometricRubyBoxes captures semantic and thin adjacent ruby while ignoring body columns', () => {
+  const boxes = [
+    { x: 400, y: 80, width: 36, height: 360, text: '漢字の読み方を学ぶ。', confidence: 0.96, role: 'main', vertical: true },
+    { x: 440, y: 90, width: 14, height: 60, text: 'かんじ', confidence: 0.92, role: 'unknown', vertical: true },
+    { x: 380, y: 90, width: 12, height: 48, text: 'よみかた', confidence: 0.91, role: 'ruby', vertical: true },
+    { x: 280, y: 80, width: 36, height: 320, text: 'とてもたのしかったです。', confidence: 0.96, role: 'main', vertical: true },
+    { x: 50, y: 760, width: 80, height: 20, text: 'イラスト', confidence: 0.9, role: 'figure', vertical: false },
+  ];
+  const rubies = extractGeometricRubyBoxes(boxes, true);
+  assert.deepEqual(rubies.map(r => r.text).sort(), ['かんじ', 'よみかた']);
+  assert.ok(rubies.every(r => r.source === 'heuristic' && r.kind === 'ruby'));
 });

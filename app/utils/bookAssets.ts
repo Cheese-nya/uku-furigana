@@ -60,6 +60,8 @@ export interface ImportedBook {
   pageStarts?: number[];
   /** Source page labels (`i`, `ii`, `1`, …), index = page - 1. */
   pageLabels?: string[];
+  /** Original-reader cache records keyed by source page or spine image. */
+  ocrPages?: Array<{ pageKey: string; pageResult: OcrPageResult }>;
   /** Non-fatal things the importer removed or could not restore; the preview lists them. */
   warnings: ImportWarning[];
 }

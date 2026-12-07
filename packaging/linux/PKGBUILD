@@ -1,5 +1,5 @@
 pkgname=uku-furigana
-_version=1.9.0-rc.4
+_version=1.9.0-rc.5
 pkgver=${_version/-rc./rc}
 pkgrel=1
 pkgdesc='Japanese reader with furigana and offline OCR'

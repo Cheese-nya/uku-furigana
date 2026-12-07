@@ -1,6 +1,7 @@
 import type { AnalyzedToken } from './analyze';
 import { DictionaryStore } from './dictionaryStore';
-import { lookupAt, type LookupResult } from './lookup';
+import { compactJapaneseText } from './japaneseLayoutText';
+import { lookupAt, lookupOcrAt, type LookupResult } from './lookup';
 import { Translator, loadTranslationSettings, translationCacheKey, type TranslateOptions, type TranslationSettings } from './translation';
 import { defaultTranslationStore } from './translationStore';
 
@@ -18,7 +19,7 @@ export interface DictionaryInfo {
 
 /** What the reader needs from lookup and translation; built once per settings change by useReadingTools. */
 export interface ReaderTools {
-  lookup(text: string, offset: number, onPreparing?: (progress: number) => void): Promise<LookupResult | null>;
+  lookup(text: string, offset: number, onPreparing?: (progress: number) => void, source?: 'ocr' | 'pdf'): Promise<LookupResult | null>;
   /** `onPartial` receives each part as it is ready (cache first, then batch by batch); `leading` texts are on screen. */
   translate(bookId: string, texts: string[], options?: Pick<TranslateOptions, 'onPartial' | 'leading'>, signal?: AbortSignal): Promise<Map<string, string>>;
   countTranslated(bookId: string, texts: string[]): Promise<number>;
@@ -80,11 +81,24 @@ export function createReaderTools(options: {
   const store = defaultTranslationStore();
   const translator = new Translator({ store, settings: () => options.settings });
   return {
-    async lookup(text, offset, onPreparing) {
+    async lookup(text, offset, onPreparing, source) {
       await ensureBuiltinDictionary(onPreparing);
-      const tokens = await options.analyze(text);
       const dictionaries = getDictionaryStore();
-      return lookupAt(text, offset, tokens, terms => dictionaries.find(terms));
+      const find = (terms: string[]) => dictionaries.find(terms);
+      if (!source) {
+        return lookupAt(text, offset, await options.analyze(text), find);
+      }
+      const normalized = compactJapaneseText(text);
+      const tap = normalized.sourceOffsets.indexOf(offset);
+      if (tap < 0) return null;
+      // Exact headwords remain usable when the tokenizer is unavailable.
+      const tokens = await options.analyze(normalized.text).catch(() => []);
+      const result = await lookupOcrAt(normalized.text, tap, tokens, find);
+      return result && {
+        ...result,
+        start: normalized.sourceOffsets[result.start],
+        end: normalized.sourceOffsets[result.end - 1] + 1,
+      };
     },
     translate: (bookId, texts, opts, signal) => translator.translate(bookId, texts, signal, opts),
     countTranslated: (bookId, texts) => store.count(bookId, translationCacheKey(options.settings), texts),

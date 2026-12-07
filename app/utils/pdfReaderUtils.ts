@@ -1,6 +1,6 @@
 import type { ScriptLine } from './furigana';
 import { approximateOcrGlyphEdges, getOcrGlyphEdges, measureGlyphLayout } from './ocrGlyphLayout';
-import type { OcrPageResult, OcrRawBox } from './ocrTypes';
+import type { OcrLineGeometry, OcrPageResult, OcrRawBox } from './ocrTypes';
 
 export type PdfZoomMode = 'fit-width' | 'fit-page' | number;
 
@@ -227,6 +227,7 @@ export interface PdfTextSpanMeta {
   endOffset: number;
   /** Inline glyph boundaries for the original UTF-16 offsets of this text item. */
   inlineGlyphEdges?: number[];
+  sourceInline?: { start: number; size: number };
 }
 
 export interface PdfTextGroup {
@@ -234,6 +235,30 @@ export interface PdfTextGroup {
   text: string;
   vertical: boolean;
   spans: PdfTextSpanMeta[];
+}
+
+function sliceGeometry(
+  geometry: OcrLineGeometry | undefined,
+  runStart: number,
+  runEnd: number,
+  sliceStart: number,
+  sliceSize: number,
+): OcrLineGeometry | undefined {
+  if (!geometry || !(sliceSize > 0)) return undefined;
+  const cells = geometry.cells.slice(runStart, runEnd);
+  if (cells.length !== runEnd - runStart) return undefined;
+  const rescaled = cells.map(cell => ({
+    ...cell,
+    start: Math.max(0, Math.min(1, (cell.start - sliceStart) / sliceSize)),
+    end: Math.max(0, Math.min(1, (cell.end - sliceStart) / sliceSize)),
+    ...(cell.centre !== undefined
+      ? { centre: Math.max(0, Math.min(1, (cell.centre - sliceStart) / sliceSize)) }
+      : {}),
+  }));
+  if (rescaled.some((cell, idx) => !(cell.start < cell.end) || (idx > 0 && cell.start < rescaled[idx - 1].end - 1e-7))) {
+    return undefined;
+  }
+  return { angle: geometry.angle, cells: rescaled };
 }
 
 export function keepOcrOutsidePdfText(
@@ -295,12 +320,16 @@ export function keepOcrOutsidePdfText(
     if (runEnd > runStart) {
       const start = edges[runStart];
       const size = edges[runEnd] - start;
+      const lineGeometry = sliceGeometry(box.lineGeometry, runStart, runEnd, start, size);
+      const precisionGeometry = sliceGeometry(box.precisionGeometry, runStart, runEnd, start, size);
       remaining.push({
         ...box,
         ...(vertical ? { y: inlinePixelStart + start * inlinePixelSize, height: size * inlinePixelSize }
           : { x: inlinePixelStart + start * inlinePixelSize, width: size * inlinePixelSize }),
         text: glyphs.slice(runStart, runEnd).join(''),
         glyphEdges: edges.slice(runStart, runEnd + 1).map(edge => (edge - start) / size),
+        lineGeometry,
+        precisionGeometry,
       });
     }
     runStart = index + 1;
@@ -515,10 +544,15 @@ export function alignPdfTextToInk(groups: readonly PdfTextGroup[], pixels?: Imag
       const text = normalized.text.trim();
       if (!text) continue;
       const trimmedStart = normalized.text.length - normalized.text.trimStart().length;
+      const expected = approximateOcrGlyphEdges(text, vertical);
       const measured = pixels && measureGlyphLayout(pixels, { pageWidth: 100, pageHeight: 100 }, {
-        text, vertical, x: span.xPct, y: span.yPct, width: span.widthPct, height: span.heightPct,
-      });
-      const edges = measured?.glyphEdges ?? approximateOcrGlyphEdges(text, vertical);
+        text, vertical, x: span.sourceInline?.start ?? span.xPct, y: span.yPct,
+        width: span.sourceInline?.size ?? span.widthPct, height: span.heightPct,
+      })?.glyphEdges;
+      // Quiet punctuation at either end can make an otherwise correctly placed PDF span look too short.
+      const maxInset = 0.55 / Math.max(1, expected.length - 1);
+      const edges = measured && (!span.sourceInline ||
+        (measured[0] <= maxInset && 1 - measured[measured.length - 1] <= maxInset)) ? measured : expected;
       const boundaries: number[] = [];
       let offset = trimmedStart;
       let glyphIndex = 0;
@@ -583,8 +617,9 @@ export function computePdfRubyOverlays(
         sy = span.yPct + span.heightPct * fracStart;
         sh = Math.max(0.2, span.heightPct * (fracEnd - fracStart));
       } else {
-        sx = span.xPct + span.widthPct * fracStart;
-        sw = Math.max(0.2, span.widthPct * (fracEnd - fracStart));
+        const { start: inlineStart, size: inlineSize } = span.sourceInline ?? { start: span.xPct, size: span.widthPct };
+        sx = inlineStart + inlineSize * fracStart;
+        sw = Math.max(0.2, inlineSize * (fracEnd - fracStart));
       }
 
       minX = Math.min(minX, sx);
@@ -635,7 +670,11 @@ export function layoutPdfRubyPage(groups: PdfTextGroup[], lines: ScriptLine[]): 
   };
   return groups.flatMap((group, groupIndex) => {
     const vertical = group.vertical;
-    const bounds = group.spans.filter(span => span.text.trim()).map(span => rubyAxes(span, vertical));
+    const bounds = group.spans.filter(span => span.text.trim()).map(span => {
+      const axes = rubyAxes(span, vertical);
+      if (!span.sourceInline) return axes;
+      return { ...axes, start: span.sourceInline.start, end: span.sourceInline.start + span.sourceInline.size };
+    });
     if (!bounds.length) return [];
     const lineStart = Math.min(...bounds.map(box => box.start));
     const lineEnd = Math.max(...bounds.map(box => box.end));

@@ -54,3 +54,21 @@ export function bodyGlyphHeight(heights: number[]): number {
 export function runningHeadKey(text: string): string {
   return text.replace(/[\d０-９]+/g, '#').replace(/\s+/g, '');
 }
+
+/** Ignore extraction spaces between Japanese glyphs and retain the original UTF-16 positions. */
+const JAPANESE_EXTRACTION_SPACE_RE = /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々〆〇])[ \t]+(?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々〆〇])/gu;
+
+export function compactJapaneseText(source: string): { text: string; sourceOffsets: number[] } {
+  let text = '';
+  let cursor = 0;
+  const sourceOffsets: number[] = [];
+  for (const match of source.matchAll(JAPANESE_EXTRACTION_SPACE_RE)) {
+    const end = match.index + match[1].length;
+    text += source.slice(cursor, end);
+    for (let i = cursor; i < end; i++) sourceOffsets.push(i);
+    cursor = match.index + match[0].length;
+  }
+  text += source.slice(cursor);
+  for (let i = cursor; i < source.length; i++) sourceOffsets.push(i);
+  return { text: text.replace(/[\r\n]/g, ' '), sourceOffsets };
+}

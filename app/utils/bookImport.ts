@@ -122,7 +122,7 @@ export async function detectBookFormat(file: File): Promise<DetectedBookFormat> 
 }
 
 function fromImportedBook(
-  book: ImportedBook & { ocrPages?: Array<{ pageKey: string; pageResult: OcrPageResult }> },
+  book: ImportedBook,
   format: 'epub' | 'pdf' | 'image',
   sourceFile?: File | Blob,
 ): ParsedBookFile {

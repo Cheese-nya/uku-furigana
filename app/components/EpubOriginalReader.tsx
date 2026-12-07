@@ -10,8 +10,8 @@ import React, {
   useState,
 } from 'react';
 import { KANJI_REGEX, type ScriptLine } from '../utils/furigana';
-import { OriginalPageOcr, type OriginalOcrSource } from './OriginalPageOcr';
-import { throwIfAborted } from '../utils/importErrors';
+import { OriginalPageOcr, type OcrLookupReadingHint, type OriginalOcrSource } from './OriginalPageOcr';
+import { rasterizeEpubImage } from '../utils/epubOcr';
 import type { Translations } from '../utils/i18n';
 import type { BookItem } from '../utils/libraryDatabase';
 import type { ReaderPrefs } from '../utils/readerPreferences';
@@ -49,31 +49,6 @@ export interface EpubSpineRenderContext {
   images: EpubImageElementInfo[];
 }
 
-async function rasterizeEpubImage(image: EpubImageElementInfo, signal: AbortSignal): Promise<HTMLCanvasElement> {
-  const img = new Image();
-  const cancel = () => img.removeAttribute('src');
-  signal.addEventListener('abort', cancel, { once: true });
-  try {
-    throwIfAborted(signal);
-    img.src = image.blobUrl;
-    await img.decode();
-    throwIfAborted(signal);
-    if (!img.naturalWidth || !img.naturalHeight) throw new Error('EPUB image has no intrinsic dimensions');
-    const scale = Math.min(1, 1800 / Math.max(img.naturalWidth, img.naturalHeight));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-    const context = canvas.getContext('2d');
-    if (!context) throw new Error('Canvas 2D context unavailable for EPUB OCR');
-    context.fillStyle = '#fff';
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(img, 0, 0, canvas.width, canvas.height);
-    return canvas;
-  } finally {
-    signal.removeEventListener('abort', cancel);
-  }
-}
-
 export interface EpubOriginalReaderHandle {
   jumpToLine: (lineIndex: number, searchMatch?: { start: number; end: number }) => void;
   jumpToChapter: (chapterIndex: number) => void;
@@ -103,7 +78,13 @@ export interface EpubOriginalReaderProps {
     percent: number;
     ranges: EpubSpineRange[];
   }) => void;
-  onLookup: (text: string, offset: number, anchor: HTMLElement) => void;
+  onLookup: (
+    text: string,
+    offset: number,
+    anchor: HTMLElement,
+    source?: 'ocr',
+    readingHint?: OcrLookupReadingHint,
+  ) => void;
   onTapCanvas: () => void;
   onToggleHud?: () => void;
   onKeyCommand?: (command: 'toc' | 'search' | 'bookmark' | 'escape') => void;

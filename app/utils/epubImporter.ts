@@ -702,6 +702,7 @@ export async function importEpub(
   const headingFallbackChapters: ImportedChapter[] = [];
   let textLineCount = 0;
   let hasVisualSpineItem = false;
+  const imageSpines = new Set<string>();
 
   for (let spineIndex = 0; spineIndex < spineItems.length; spineIndex += 1) {
     throwIfAborted(options.signal);
@@ -714,6 +715,7 @@ export async function importEpub(
 
     if (spineItem.mediaType.startsWith('image/') && spineItem.mediaType !== 'image/svg+xml') {
       hasVisualSpineItem = true;
+      imageSpines.add(spineItem.zipPath);
       if (coverZipPath && nonNavSpineCount > 1 && spineItem.zipPath === coverZipPath) {
         continue;
       }
@@ -872,6 +874,10 @@ export async function importEpub(
     flushCurrentLine();
     spineEntries.push(...deferredEntries);
 
+    if (!spineEntries.some(entry => entry.kind === 'text') &&
+        (findElements(body, 'img').length || findElements(body, 'image').length)) {
+      imageSpines.add(spineItem.zipPath);
+    }
     if (spineEntries.some(entry => entry.kind === 'image')) {
       hasVisualSpineItem = true;
     }
@@ -976,10 +982,23 @@ export async function importEpub(
   const spineDirAttr = (spineEl?.getAttribute('page-progression-direction') || '').trim().toLowerCase();
   const defaultWritingMode: 'vertical' | undefined = spineDirAttr === 'rtl' ? 'vertical' : undefined;
 
+  let ocrPages: ImportedBook['ocrPages'];
+  if (imageSpines.size && typeof document !== 'undefined' && options.ocr !== 'off') {
+    const { loadOcrSettings } = await import('./ocrSettings');
+    if (options.ocr === 'force' || loadOcrSettings().autoOcrScannedPdf) {
+      const { prepareEpubOcr } = await import('./epubOcr');
+      const result = await prepareEpubOcr(data, imageSpines, options);
+      ocrPages = result.pages;
+      const recognized = ocrPages.filter(entry => entry.pageResult.boxes.length).length;
+      if (recognized) warnings.push({ code: 'ocr-recognized', count: recognized });
+      if (result.failed) warnings.push({ code: 'ocr-pages-failed', count: result.failed });
+    }
+  }
   report(options, { stage: 'done', current: 1, total: 1 });
   return {
     title,
     author,
+    ...(ocrPages?.length ? { ocrPages } : {}),
     text: lines.join('\n'),
     overrides,
     chapters,

@@ -1,3 +1,22 @@
+# 🎏 浮く Uku Furigana V1.9.0-rc.5 发布说明 (Release Notes)
+
+## 原图振假名重排与去重
+- **原书印刷振假名归属去重**：自动识别并关联原书已有印刷振假名（含 `block_rubi` 与几何小字）和傍点；已有注音的汉字不重复叠加假名，插图内框与傍点（`emphasis`）仅参与避障而不会误吞汉字注音。
+- **段落注音回投与联合避让排版**：按段落语境标注后再映射回原文行框，支持单字注音 / 熟字训整词标注、跨行词条点击查词提示，以及基于油墨掩码、`0.5x` 基准字号与 PAV 保序算法的多词错位避让；密排实在无法无遮挡落位的词条会给出弱视觉指示并支持直接点击查看读音。
+
+## 混合 PDF 与纯图 EPUB
+- **混合扫描 PDF 与纯图 EPUB 预处理**：自动检测透明隐藏 OCR 文字层并改用本地 OCR 替换，保留混合页未被可选文字覆盖大图的 OCR 缓存；纯图 EPUB 支持导入期批量光栅化与 OCR 预热，同时完整兼容旧版 OCR 缓存。
+
+## 桌面端按需高精度字级定位（实验性）
+- **按需精修（`linux-x86_64` 已验证）**：桌面端可在「阅读工具 → 本地 OCR」按需下载 `findtextCenterNet`（约 234 MB，支持断点续传、SHA-256 校验、取消与一键移除），仅针对当前阅读页的斜行、密排或原印振假名密集区域在后台独立 Worker 精修字框，空闲 90 秒自动释放内存。
+
+## English
+- **Original-Page Furigana Deduplication & Joint Placement**: Attributes printed rubies (including `block_rubi` and thin geometric marks) to base kanji to suppress duplicate furigana while keeping emphasis dots (bouten) and illustrations as obstacle-only; projects paragraph-level readings back to line boxes with mono-ruby vs jukujikun grouping, cross-line lookup hints, W3C `0.5x` baseline sizing, PAV collision staggering, ink-mask collision checks, and tap-to-view indicators when ultra-dense spans cannot fit without overlap.
+- **Hybrid PDFs & Image EPUBs**: Replaces invisible embedded OCR text layers with clean local OCR, caches hybrid OCR outside selectable text on uncovered large raster regions, pre-OCRs image EPUBs on import, and remains backwards-compatible with legacy OCR caches.
+- **On-Demand Desktop Precision Glyph Alignment (Verified on `linux-x86_64`)**: Optional on-demand download (~234 MB `findtextCenterNet`, with `Range` resume, SHA-256 verification, cancel, and removal) refines skewed, packed, or ruby-heavy regions on the active page in an isolated WASM worker and auto-releases idle sessions after 90s.
+
+---
+
 # 🎏 浮く Uku Furigana V1.9.0-rc.4 发布说明 (Release Notes)
 
 ## 本地 OCR 加速

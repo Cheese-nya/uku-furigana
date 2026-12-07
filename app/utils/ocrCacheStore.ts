@@ -149,14 +149,31 @@ export class OcrCacheStore {
 
     if (this.isDesktop()) {
       const fetchFn = resolveFetch(this.options.fetch);
-      const response = await fetchFn(cacheUrl(bookId), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ entries: validEntries }),
-      });
-      if (!response.ok) {
-        throw new Error(`Failed to save OCR cache: HTTP ${response.status}`);
+      // The desktop server caps each request at 32 MiB. Dense books can exceed this in aggregate.
+      let batch: string[] = [];
+      let bytes = 0;
+      const flush = async () => {
+        const response = await fetchFn(cacheUrl(bookId), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{"entries":[' + batch.join(',') + ']}',
+        });
+        if (!response.ok) {
+          throw new Error(`Failed to save OCR cache: HTTP ${response.status}`);
+        }
+        batch = [];
+        bytes = 0;
+      };
+      for (const entry of validEntries) {
+        const json = JSON.stringify(entry);
+        const size = new Blob([json]).size + 1;
+        if (batch.length && bytes + size > 16 * 1024 * 1024) {
+          await flush();
+        }
+        batch.push(json);
+        bytes += size;
       }
+      await flush();
       return;
     }
 

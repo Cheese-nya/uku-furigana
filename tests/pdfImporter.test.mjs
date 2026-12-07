@@ -1349,3 +1349,68 @@ test('importPdf hybrid PDF avoids encodeImage on OCR-replaced sparse pages while
   ]);
   assert.deepEqual(book.pageStarts, [0, 1, 2, 3]);
 });
+
+test('importPdf replaces invisible-transcript pages via OCR and keeps hybridOcrPages for uncovered raster regions', async () => {
+  const ops = {
+    save: 1,
+    restore: 2,
+    transform: 3,
+    setTextRenderingMode: 4,
+    showText: 5,
+    paintImageXObject: 6,
+  };
+  const scanImg = { width: 580, height: 780, kind: 1, data: new Uint8Array([1, 2, 3]) };
+  const smallScanImg = { width: 400, height: 300, kind: 1, data: new Uint8Array([4, 5, 6]) };
+
+  const mixedLoader = {
+    numPages: 2,
+    getPage(n) {
+      return {
+        getViewport: () => ({ width: 600, height: 800 }),
+        getTextContent: () => ({
+          items: n === 1
+            ? [makeItem('この透明テキストは誤認識の多い埋め込み文字です。', { y: 740 })]
+            : [makeItem('上段の印刷テキスト部分は十分に長く正確です。', { y: 740 })],
+        }),
+        getOperatorList: async () => n === 1
+          ? {
+              fnArray: [ops.save, ops.transform, ops.paintImageXObject, ops.restore, ops.setTextRenderingMode, ops.showText],
+              argsArray: [[], [[580, 0, 0, 780, 10, 10]], ['ImScan1'], [], [3], ['x']],
+            }
+          : {
+              fnArray: [ops.save, ops.transform, ops.paintImageXObject, ops.restore],
+              argsArray: [[], [[400, 0, 0, 300, 100, 100]], ['ImPartial2'], []],
+            },
+        objs: {
+          get: name => (name === 'ImScan1' ? scanImg : name === 'ImPartial2' ? smallScanImg : undefined),
+        },
+      };
+    },
+    getMetadata: () => ({ info: { Title: 'Invisible And Mixed' } }),
+    getOutline: () => null,
+    getPageIndex: () => 0,
+    getDestination: () => null,
+  };
+
+  const book = await importPdf(new ArrayBuffer(8), 'invisible-mixed.pdf', mixedLoader, {
+    ocr: 'auto',
+    ops,
+    encodeImage: async () => ({ mime: 'image/jpeg', data: new Uint8Array([9]) }),
+    recognizePage: async ({ pageIndex }) => ({
+      pageIndex,
+      pageWidth: 600,
+      pageHeight: 800,
+      engineUsed: 'ndlocr-lite',
+      elapsedMs: 8,
+      warnings: [],
+      boxes: pageIndex === 0
+        ? [{ x: 60, y: 120, width: 480, height: 28, text: '一頁目はローカルＯＣＲで置換されました。', confidence: 0.96, role: 'main', vertical: false }]
+        : [{ x: 110, y: 500, width: 320, height: 26, text: '画像内の追補テキストです。', confidence: 0.95, role: 'main', vertical: false }],
+    }),
+  });
+
+  assert.equal(book.text.includes('透明テキストは誤認識'), false);
+  assert.equal(book.text.includes('ローカルＯＣＲで置換'), true);
+  assert.equal(book.text.includes('上段の印刷テキスト'), true);
+  assert.ok(Array.isArray(book.ocrPages) && book.ocrPages.length === 2);
+});

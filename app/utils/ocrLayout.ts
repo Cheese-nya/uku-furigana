@@ -10,7 +10,7 @@ import {
   glyphLength,
   runningHeadKey,
 } from './japaneseLayoutText';
-import type { OcrPageResult, OcrRawBox } from './ocrTypes';
+import type { OcrPageResult, OcrPrintedRubyBox, OcrRawBox } from './ocrTypes';
 import { sanitizeText } from './textSanitize';
 
 const KANA_CHAR_RE = /[\u3040-\u309F\u30A0-\u30FFー・]/;
@@ -158,6 +158,49 @@ export function detectPageWritingMode(boxes: readonly OcrRawBox[]): boolean {
   return verticalWeight > horizontalWeight;
 }
 
+function isGeometricRubyCandidate(
+  box: OcrRawBox,
+  mainBoxes: readonly OcrRawBox[],
+  bodyThick: number,
+  vertical: boolean,
+): boolean {
+  const thick = boxThickness(box, vertical);
+  if (thick >= bodyThick * 0.62) return false;
+  const len = glyphLength(box.text);
+  if (len === 0) return false;
+
+  const kr = kanaRatio(box.text);
+  const clearlySmall = thick <= bodyThick * 0.55;
+  if (clearlySmall) {
+    if (len > 24 || kr < 0.7) return false;
+  } else if (len > 14 || kr < 0.8) {
+    return false;
+  }
+
+  const boxCX = box.x + box.width / 2;
+  const boxCY = box.y + box.height / 2;
+
+  for (const main of mainBoxes) {
+    if (main === box) continue;
+    if (vertical) {
+      const mainCX = main.x + main.width / 2;
+      if (boxCX <= mainCX) continue;
+      const gap = box.x - (main.x + main.width);
+      if (gap < -bodyThick * 0.4 || gap > bodyThick * 1.2) continue;
+      const overlap = Math.min(box.y + box.height, main.y + main.height) - Math.max(box.y, main.y);
+      if (overlap >= Math.min(box.height, main.height) * 0.5) return true;
+    } else {
+      const mainCY = main.y + main.height / 2;
+      if (boxCY >= mainCY) continue;
+      const gap = main.y - (box.y + box.height);
+      if (gap < -bodyThick * 0.4 || gap > bodyThick * 1.2) continue;
+      const overlap = Math.min(box.x + box.width, main.x + main.width) - Math.max(box.x, main.x);
+      if (overlap >= Math.min(box.width, main.width) * 0.5) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Dual-layer furigana filter:
  * 1. Semantic role filtering (`ruby`, `ad`, `figure`, `running-head`) plus IoU overlap suppression
@@ -196,43 +239,68 @@ export function filterRubyBoxes(
   const mainBoxes = active.filter(b => boxThickness(b, vertical) >= bodyThick * 0.72);
   if (mainBoxes.length === 0) return active;
 
-  return active.filter(box => {
-    const thick = boxThickness(box, vertical);
-    if (thick >= bodyThick * 0.62) return true;
-    const len = glyphLength(box.text);
-    if (len === 0) return true;
+  return active.filter(box => !isGeometricRubyCandidate(box, mainBoxes, bodyThick, vertical));
+}
 
-    const kr = kanaRatio(box.text);
-    const clearlySmall = thick <= bodyThick * 0.55;
-    if (clearlySmall) {
-      if (len > 24 || kr < 0.7) return true;
-    } else if (len > 14 || kr < 0.8) {
-      return true;
+/**
+ * Extract printed-ruby boxes from line/box results (Apple Vision or legacy OCR caches that did not
+ * store DEIM `block_rubi`), using the same semantic + geometric criteria as `filterRubyBoxes`.
+ */
+export function extractGeometricRubyBoxes(
+  boxes: readonly OcrRawBox[],
+  vertical = detectPageWritingMode(boxes),
+): OcrPrintedRubyBox[] {
+  const valid = boxes.filter(
+    box => box && box.width > 0 && box.height > 0 && typeof box.text === 'string' && box.text.trim().length > 0,
+  );
+  if (valid.length === 0) return [];
+
+  const rubies: OcrPrintedRubyBox[] = [];
+  const seen = new Set<OcrRawBox>();
+  for (const box of valid) {
+    if (box.role === 'ruby') {
+      seen.add(box);
+      rubies.push({
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: box.height,
+        confidence: box.confidence,
+        vertical: box.vertical,
+        kind: 'ruby',
+        source: 'heuristic',
+        text: box.text.trim(),
+      });
     }
+  }
 
-    const boxCX = box.x + box.width / 2;
-    const boxCY = box.y + box.height / 2;
+  const bodyCandidates = valid.filter(
+    box => box.role !== 'figure' && box.role !== 'running-head' && box.role !== 'ruby' && box.role !== 'ad',
+  );
+  if (bodyCandidates.length <= 1) return rubies;
 
-    for (const main of mainBoxes) {
-      if (main === box) continue;
-      if (vertical) {
-        const mainCX = main.x + main.width / 2;
-        if (boxCX <= mainCX) continue;
-        const gap = box.x - (main.x + main.width);
-        if (gap < -bodyThick * 0.4 || gap > bodyThick * 1.2) continue;
-        const overlap = Math.min(box.y + box.height, main.y + main.height) - Math.max(box.y, main.y);
-        if (overlap >= Math.min(box.height, main.height) * 0.5) return false;
-      } else {
-        const mainCY = main.y + main.height / 2;
-        if (boxCY >= mainCY) continue;
-        const gap = main.y - (box.y + box.height);
-        if (gap < -bodyThick * 0.4 || gap > bodyThick * 1.2) continue;
-        const overlap = Math.min(box.x + box.width, main.x + main.width) - Math.max(box.x, main.x);
-        if (overlap >= Math.min(box.width, main.width) * 0.5) return false;
-      }
+  const bodyThick = weightedBodyThickness(bodyCandidates, vertical);
+  if (bodyThick <= 0) return rubies;
+  const mainBoxes = bodyCandidates.filter(b => boxThickness(b, vertical) >= bodyThick * 0.72);
+  if (mainBoxes.length === 0) return rubies;
+
+  for (const box of bodyCandidates) {
+    if (seen.has(box)) continue;
+    if (isGeometricRubyCandidate(box, mainBoxes, bodyThick, vertical)) {
+      rubies.push({
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: box.height,
+        confidence: box.confidence,
+        vertical: box.vertical,
+        kind: 'ruby',
+        source: 'heuristic',
+        text: box.text.trim(),
+      });
     }
-    return true;
-  });
+  }
+  return rubies;
 }
 
 /** DEIM may return overlapping line detections or a whole region alongside its individual lines. */

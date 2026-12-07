@@ -11,10 +11,10 @@ import { INFLECTION_LABELS } from '../utils/lookup';
 import type { LookupResult } from '../utils/lookup';
 
 export type LookupState =
-  | { status: 'loading'; query: string; progress?: number }
-  | { status: 'done'; result: LookupResult }
-  | { status: 'missing'; query: string }
-  | { status: 'error'; query: string; error: string };
+  | { status: 'loading'; query: string; progress?: number; readingHint?: { surface: string; reading: string } }
+  | { status: 'done'; result: LookupResult; readingHint?: { surface: string; reading: string } }
+  | { status: 'missing'; query: string; readingHint?: { surface: string; reading: string } }
+  | { status: 'error'; query: string; error: string; readingHint?: { surface: string; reading: string } };
 
 export interface LookupCardProps {
   state: LookupState | null;
@@ -32,10 +32,21 @@ const fill = (template: string, values: Record<string, string | number>) =>
   template.replace(/\{(\w+)\}/g, (_, key: string) => String(values[key] ?? ''));
 
 function Entries({ state, dictTitles, locale, t }: { state: LookupState; dictTitles: Record<string, string>; locale: string; t: Translations }) {
+  const hint = state.readingHint;
+  const renderHintHeader = () =>
+    hint ? (
+      <div className="mb-1.5 flex items-baseline gap-2">
+        <ruby className="font-[family-name:var(--font-mincho)] text-xl font-semibold text-[var(--label)]">
+          {hint.surface}
+          <rt className="font-sans text-[11px] font-medium text-[var(--ruby)]">{hint.reading}</rt>
+        </ruby>
+      </div>
+    ) : null;
+
   if (state.status === 'loading') {
     return (
       <div className="px-4 py-5 text-sm text-[var(--label-2)]">
-        <b className="mb-1 block font-[family-name:var(--font-mincho)] text-xl text-[var(--label)]">{state.query}</b>
+        {hint ? renderHintHeader() : <b className="mb-1 block font-[family-name:var(--font-mincho)] text-xl text-[var(--label)]">{state.query}</b>}
         {state.progress !== undefined ? fill(t.lookupPreparing, { percent: Math.round(state.progress * 100) }) : <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--fill)] border-t-[var(--label)] align-middle" />}
       </div>
     );
@@ -43,7 +54,7 @@ function Entries({ state, dictTitles, locale, t }: { state: LookupState; dictTit
   if (state.status !== 'done') {
     return (
       <div className="px-4 py-[18px] text-sm leading-relaxed text-[var(--label-2)]">
-        <b className="mb-1 block font-[family-name:var(--font-mincho)] text-xl text-[var(--label)]">{state.query}</b>
+        {hint ? renderHintHeader() : <b className="mb-1 block font-[family-name:var(--font-mincho)] text-xl text-[var(--label)]">{state.query}</b>}
         {state.status === 'missing' ? t.lookupNotFound : fill(t.lookupFailed, { error: state.error })}
       </div>
     );
@@ -55,8 +66,13 @@ function Entries({ state, dictTitles, locale, t }: { state: LookupState; dictTit
   const inflection = result.inflections.map(code => INFLECTION_LABELS[code]?.[lang]).filter(Boolean).join(' · ');
   return (
     <div className="px-4 pb-1.5 pt-3.5">
-      <div className="mb-2 flex items-center gap-1.5 text-xs text-[var(--label-2)]">
+      <div className="mb-2 flex flex-wrap items-center gap-1.5 text-xs text-[var(--label-2)]">
         {t.lookupQuery} <b className="font-semibold text-[var(--label)]">{result.query}</b>
+        {hint && hint.surface !== result.query && (
+          <span className="rounded-md bg-[var(--fill-2)] px-1.5 py-0.5 text-[11px] text-[var(--label-2)]">
+            {hint.surface}（{hint.reading}）
+          </span>
+        )}
         {result.lemma !== result.query && (
           <span className="ml-auto text-[11px] text-[var(--label-3)]">{[result.lemma, inflection].filter(Boolean).join(' · ')}</span>
         )}

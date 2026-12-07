@@ -21,6 +21,9 @@ This software includes or bundles the following third-party components, each und
 | Capacitor（iOS 版） | MIT | <https://github.com/ionic-team/capacitor> |
 | pywebview（Windows 版） | BSD-3-Clause | <https://github.com/r0x0r/pywebview> |
 | PyInstaller bootloader（Windows 版） | GPL-2.0 with bootloader exception | <https://github.com/pyinstaller/pyinstaller> |
+| NDLOCR-Lite v2.0.0（含 DEIMv2 DINOv3 ViT-Tiny 蒸馏主干条款） | CC BY 4.0 / DINOv3 License | <https://github.com/ndl-lab/ndlocr-lite> |
+| ndlocrlite-web（对照测试方法参考） | CC BY 4.0 | <https://github.com/yuta1984/ndlocrlite-web> |
+| findtextCenterNet（桌面端按需下载精确字框检测模型 `TextDetector.quant.onnx`） | MIT | <https://github.com/lithium0003/findtextCenterNet> |
 
 完整的 Apache-2.0 许可证文本见 <https://www.apache.org/licenses/LICENSE-2.0>。MIT 与 BSD 许可证全文随各组件源码分发，也可在上述来源仓库中查阅。
 
@@ -160,22 +163,33 @@ from and not be held liable to the user for any such damages as noted
 above as far as the program is concerned.
 ```
 
-## NDLOCR-Lite (`ndl-lab/ndlocr-lite`)
+## NDLOCR-Lite v2.0.0 (`ndl-lab/ndlocr-lite`)
 
-本应用内置的本地日语 OCR 布局检测与行文本识别模型来自国立国会図書館（National Diet Library, Japan）发布的 [NDLOCR-Lite](https://github.com/ndl-lab/ndlocr-lite)，依据 **Creative Commons Attribution 4.0 International (CC BY 4.0)** 许可使用。
+本应用内置的本地日语 OCR 布局检测与行文本识别模型来自国立国会図書館（National Diet Library, Japan）发布的 [NDLOCR-Lite v2.0.0](https://github.com/ndl-lab/ndlocr-lite)（固定提交 `1f3adc7af311af1ce4cbbd4d9089f30781d01313`），依据 **Creative Commons Attribution 4.0 International (CC BY 4.0)** 许可使用。
 
 ```
-NDLOCR-Lite — National Diet Library (国立国会図書館)
+NDLOCR-Lite v2.0.0 — National Diet Library (国立国会図書館)
 Copyright (c) National Diet Library, Japan
 Licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
-Source: https://github.com/ndl-lab/ndlocr-lite
-Included models & config:
-  - deim-s-1024x1024-261124.onnx
-  - parseq-ndl-24x256-30-tiny-499epoch-261124.onnx
-  - parseq-ndl-24x384-50-tiny-278epoch-261124.onnx
-  - parseq-ndl-24x768-100-tiny-153epoch-261124.onnx
+Source: https://github.com/ndl-lab/ndlocr-lite (commit 1f3adc7af311af1ce4cbbd4d9089f30781d01313)
+Included models & config (SHA-256 verified):
+  - deim-s-1024x1024-261124.onnx (sha256: f9a41c8453dd687f370bee199fd6d47ecf583cc14f1d839a0b416db39b356e8c)
+  - parseq-ndl-24x256-30-tiny-499epoch-261124.onnx (sha256: 063ec5b3201bce79d56c3ad73b5726cf76ec6a82f42e11a89466ae683755296c)
+  - parseq-ndl-24x384-50-tiny-278epoch-261124.onnx (sha256: d3dd9e7733aeff5c9f50687c7da6e8d01915a0bf07cfbefe1d9ac58241c61471)
+  - parseq-ndl-24x768-100-tiny-153epoch-261124.onnx (sha256: 06462b0dbd5b0b8508545c8c3d485cf20dbf4ffa652fe145e69c9e7457080602)
   - ndl.yaml / NDLmoji.yaml (compiled to ndl-config.json)
 ```
+
+**DINOv3 License Notice (DEIMv2 Backbone):**
+Per NDLOCR-Lite upstream documentation, the layout detection model (`deim-s-1024x1024-261124.onnx`) uses a ViT-Tiny backbone distilled from DINOv3. Use or distribution of the layout detection weights is also subject to the **DINOv3 License**: <https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md>.
+
+## ndlocrlite-web (`yuta1984/ndlocrlite-web`)
+
+预处理/后处理及同图对照测试方法参考自 [ndlocrlite-web](https://github.com/yuta1984/ndlocrlite-web)，依据 **Creative Commons Attribution 4.0 International (CC BY 4.0)** 许可发布。
+
+## findtextCenterNet (`lithium0003/findtextCenterNet`)
+
+桌面端可选按需下载的逐字精细定位检测模型 `TextDetector.quant.onnx` 来自 [lithium0003/findtextCenterNet](https://github.com/lithium0003/findtextCenterNet)（HuggingFace 权重提交 `c1061f171e1147ad25d619cbaad795606cc2df88`，245,386,307 bytes，SHA-256 `0bbd5abf3c8561dff23547715bda2900b065e3a25a9296f4530e7ae97af73866`），代码与权重均依据 **MIT License** 许可发布。
 
 ## ONNX Runtime Web (`onnxruntime-web`)
 

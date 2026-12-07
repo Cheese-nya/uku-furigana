@@ -12,26 +12,22 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
-    version: '1.9.0-rc.4',
+    version: '1.9.0-rc.5',
     date: '2026-12-07',
     items: {
       'zh-CN': [
-        '本地 OCR 导入大幅提速：跳过扫描 PDF 无效首遍拆图，桌面端模型常驻缓存、移动端分块分阶段批处理，支持 WebGPU 与多线程 WASM 加速及 Apple Vision 并发。',
-        'OCR 识别与排版重建升级：支持首行缩进分段、同行碎片拼接、見開き双页与二段组阅读顺序、增强双层去振假名，并自动保留扫描书页中的彩页与正文插图。',
-        'Apple Vision 识别语言收紧为日语/英语并启用 Revision 3，减少简体汉字误偏；OCR 进度逐页平滑刷新。',
-        '新增 Linux 桌面版。Arch Linux 和 CachyOS 可通过 pacman 安装。',
-        'PDF 和 EPUB 新增原版视图，保留页面图像和书籍排版，可切换到重排视图。',
-        '扫描页的 OCR 假名使用透明底，横排显示在原字上方，竖排显示在原字右侧，并按印刷字形对齐。',
-        '导出封面保留：EPUB、PDF 与 Word (.docx) 导出完整保留原书封面，可与逐句翻译对照导出同时生效。',
+        '原图注音去重与联合避让排版：自动识别原书已印振假名与傍点并避免重复叠加，按段落语义回投原页，支持斜行/密排联合错位避让，无法无遮挡落位的词条支持点按直接查看读音。',
+        '混合 PDF 与纯图 EPUB：自动替换透明隐藏 OCR 文字层，保留未覆盖大图区域混合 OCR 缓存，支持纯图 EPUB 导入期批量预热并兼容旧版 OCR 缓存。',
+        '桌面端按需高精度字级定位（实验性）：支持离线下载/断点续传/移除 `findtextCenterNet` 定位模型，按页局部精修难点汉字框并在空闲时自动释放内存。',
+        '本地 OCR 导入加速与布局重建：支持 WebGPU / 多线程 WASM SIMD 加速与 Apple Vision 并发，自动保留彩页插图、首行缩进分段与見開き/二段组阅读顺序。',
+        '新增 Linux 桌面版（含 Arch Linux pacman 包）、PDF/EPUB 原版与重排双视图，以及保留原书封面的多格式导出。',
       ],
       en: [
-        'Faster offline OCR import: eliminated redundant scanned-PDF image decoding, added 4-session desktop caching and chunked stage-batched inference, WebGPU & multi-threaded WASM acceleration, and concurrent Apple Vision.',
-        'Upgraded OCR accuracy & layout reconstruction: first-line indent paragraphs, collinear fragment merging, spread & two-tier reading order, stronger ruby filtering, and automatic illustration retention for scanned books.',
-        'Tuned Apple Vision to ja-JP/en-US with Revision 3 to avoid Simplified Chinese substitutions, and smoothed per-page OCR progress.',
-        'Added a Linux desktop app with a pacman package for Arch Linux and CachyOS.',
-        'The new PDF and EPUB original view preserves page images and layout, with an option to switch to reflow.',
-        'OCR furigana uses a transparent background above horizontal text or right of vertical text, aligned to printed glyphs.',
-        'Export Cover Preservation: Keeps original book covers across EPUB, PDF, and DOCX exports alongside bilingual line-by-line translations.',
+        'Original-page furigana deduplication & joint placement: attributes source printed rubies (keeping bouten obstacle-only), projects paragraph readings back to line boxes with PAV staggering & ink-mask checks, and lets readers tap dense unplaced words directly.',
+        'Hybrid PDFs & image EPUBs: replaces invisible OCR transcripts, retains hybrid OCR on uncovered raster regions, pre-OCRs image EPUBs on import, and stays compatible with legacy OCR caches.',
+        'Desktop precision glyph alignment (experimental): optional on-demand findtextCenterNet model download/resume/removal refines skewed, dense, or ruby-heavy lines per active page and releases memory when idle.',
+        'Faster offline OCR & layout reconstruction: lazy WebGPU / multi-threaded WASM SIMD and concurrent Apple Vision, automatic illustration retention, first-line indent paragraphs, and spread/two-tier reading order.',
+        'Linux desktop bundle (including Arch Linux pacman package), original/reflow PDF & EPUB reader modes, and cover-preserving exports.',
       ],
     },
   },

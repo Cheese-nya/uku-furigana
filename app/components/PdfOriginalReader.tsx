@@ -11,13 +11,14 @@ import React, {
   type RefObject,
 } from 'react';
 import type { ScriptLine } from '../utils/furigana';
-import { OriginalPageOcr, type OriginalOcrSource } from './OriginalPageOcr';
+import { OriginalPageOcr, type OcrLookupReadingHint, type OriginalOcrSource } from './OriginalPageOcr';
 import { throwIfAborted } from '../utils/importErrors';
 import type { Translations } from '../utils/i18n';
 import type { BookItem } from '../utils/libraryDatabase';
 import type { OcrPageResult, OcrRawBox } from '../utils/ocrTypes';
 import type { ReaderPrefs } from '../utils/readerPreferences';
 import type { ReaderTools } from '../utils/readingTools';
+import { hasInvisibleTranscript, hasUncoveredLargeRasterImage } from '../utils/pdfImageExtractor';
 import { installPdfJsCompat } from '../utils/pdfjsCompat';
 import { splitSentences } from '../utils/sentences';
 import { needsTranslation } from '../utils/translation';
@@ -77,7 +78,13 @@ export interface PdfOriginalReaderProps {
     totalLines: number;
     scrollPercent: number;
   }) => void;
-  onLookup: (text: string, offset: number, anchor: HTMLElement) => void;
+  onLookup: (
+    text: string,
+    offset: number,
+    anchor: HTMLElement,
+    source?: 'ocr' | 'pdf',
+    readingHint?: OcrLookupReadingHint,
+  ) => void;
   onTapCanvas: () => void;
   onLoadFailed?: (reason: string) => void;
   onSwitchToReflow?: () => void;
@@ -99,6 +106,7 @@ interface PdfPageLike {
     viewport: unknown;
     transform?: number[];
   }): { promise: Promise<void>; cancel(): void };
+  getOperatorList(): Promise<{ fnArray: number[]; argsArray: unknown[][] }>;
   getTextContent(params?: { includeMarkedContent?: boolean }): Promise<{
     items: PdfRawTextItem[];
     styles?: Record<string, { vertical?: boolean }>;
@@ -114,6 +122,7 @@ interface PdfDocumentLike {
 }
 
 interface PdfJsModuleLike {
+  OPS: Record<string, number>;
   GlobalWorkerOptions: { workerSrc: string };
   PasswordResponses?: { NEED_PASSWORD: number; INCORRECT_PASSWORD: number };
   RenderingCancelledException?: new (...args: unknown[]) => Error;
@@ -135,6 +144,8 @@ interface PdfJsModuleLike {
 }
 
 interface PageTextState {
+  scanned: boolean;
+  hasHybridScanRegion: boolean;
   groups: PdfTextGroup[];
   spanMetaByItemIndex: Map<number, PdfTextSpanMeta>;
   nonWhitespaceLength: number;
@@ -159,7 +170,13 @@ interface PdfPageViewProps {
   isSearchPage: boolean;
   tools: ReaderTools | null;
   bookId: string;
-  onLookup: (text: string, offset: number, anchor: HTMLElement) => void;
+  onLookup: (
+    text: string,
+    offset: number,
+    anchor: HTMLElement,
+    source?: 'ocr' | 'pdf',
+    readingHint?: OcrLookupReadingHint,
+  ) => void;
   onTapCanvas: () => void;
   onRegisterEl: (pageNumber: number, el: HTMLDivElement | null) => void;
   renderPageOverlay?: (ctx: PdfPageOverlayContext) => React.ReactNode;
@@ -413,6 +430,9 @@ function PdfPageView({
             // PDF.js already applied the font ascent, text scaling and rotation to this span.
             const rect = div.getBoundingClientRect();
             if (textLayerBounds.width > 0 && textLayerBounds.height > 0 && rect.width > 0 && rect.height > 0) {
+              if (!grouped.groups[meta.groupIndex]?.vertical) {
+                meta.sourceInline = { start: meta.xPct, size: meta.widthPct };
+              }
               meta.xPct = (rect.left - textLayerBounds.left) / textLayerBounds.width * 100;
               meta.yPct = (rect.top - textLayerBounds.top) / textLayerBounds.height * 100;
               meta.widthPct = rect.width / textLayerBounds.width * 100;
@@ -428,7 +448,22 @@ function PdfPageView({
           }
         }
 
+        const opList = await page.getOperatorList();
+        if (cancelled) return;
+        const scanned = grouped.nonWhitespaceLength > 0 && hasInvisibleTranscript(pdfjs.OPS, opList);
+        const spanCoveragePct = grouped.groups.flatMap(g => g.spans.filter(s => s.text.trim()));
+        const hasHybridScanRegion =
+          !scanned &&
+          grouped.nonWhitespaceLength >= 10 &&
+          hasUncoveredLargeRasterImage(
+            pdfjs.OPS,
+            opList,
+            { width: baseVp.width || rawDims.width, height: baseVp.height || rawDims.height },
+            spanCoveragePct,
+          );
         const nextState: PageTextState = {
+          scanned,
+          hasHybridScanRegion,
           groups: grouped.groups,
           spanMetaByItemIndex: grouped.spanMetaByItemIndex,
           nonWhitespaceLength: grouped.nonWhitespaceLength,
@@ -506,7 +541,7 @@ function PdfPageView({
         alignedTextStateRef.current = textState;
       }
       const context = document.createElement('canvas').getContext('2d');
-      if (context) context.font = '500 20px system-ui, "Noto Sans JP", sans-serif';
+      if (context) context.font = '650 20px system-ui, "Noto Sans JP", sans-serif';
       const widths = new Map<string, number>();
       const items = layoutPdfRubyPage(validGroups, lines).map(overlay => {
         let readingWidthEm = widths.get(overlay.ruby);
@@ -629,7 +664,7 @@ function PdfPageView({
           localOffset = Math.min(within, Math.max(0, (node.textContent?.length ?? 1) - 1));
         }
         const offset = Math.max(0, Math.min(group.text.length - 1, meta.startOffset + localOffset));
-        onLookup(group.text, offset, span);
+        onLookup(group.text, offset, span, 'pdf');
         return;
       }
     }
@@ -666,6 +701,7 @@ function PdfPageView({
       <div
         data-testid={`pdf-page-${pageNumber}`}
         data-pdf-page={pageNumber}
+        data-searchable-scan={textState?.scanned || undefined}
         onClick={handlePageClick}
         className="uku-pdf-page"
         style={{
@@ -683,10 +719,10 @@ function PdfPageView({
             {visibleRubyOverlays.map((ov, idx) => {
               const inlinePx = ov.vertical ? metrics.cssHeight : metrics.cssWidth;
               const crossPx = ov.vertical ? metrics.cssWidth : metrics.cssHeight;
-              const gap = 0.7;
+              const gap = 0.5;
               const fontSize = Math.min(
-                14,
-                ov.fontHeightPt * metrics.scale * 0.43,
+                22,
+                ov.fontHeightPt * metrics.scale * 0.60,
                 ov.crossRoomPct * crossPx / 100 - gap * 2,
                 ov.inlineRoomPct * inlinePx / 100 * 0.96 / ov.readingWidthEm,
               );
@@ -706,10 +742,12 @@ function PdfPageView({
         )}
         {shouldKeep && ocrReady && (
           <OriginalPageOcr bookId={bookId} sources={ocrSources} active={ocrActive}
-            automatic={(textState?.nonWhitespaceLength ?? 0) < 10} controls={ocrControls}
-            showRuby={prefs.showRuby} rubyType={rubyType} annotationRevision={annotationRevision}
-            annotateText={annotateText} bilingual={prefs.bilingual} tools={tools} searchQuery={searchQuery}
-            filterOcrLine={textState?.groups.length ? filterOcrLine : undefined} onLookup={onLookup} t={t} />
+            automatic={textState.scanned || textState.hasHybridScanRegion || textState.nonWhitespaceLength < 10}
+            controls={ocrControls} showRuby={prefs.showRuby} rubyType={rubyType}
+            annotationRevision={annotationRevision} annotateText={annotateText}
+            bilingual={prefs.bilingual} tools={tools} searchQuery={searchQuery}
+            filterOcrLine={!textState.scanned && textState.groups.length ? filterOcrLine : undefined}
+            onLookup={onLookup} t={t} />
         )}
         {renderPageOverlay && (
           <div className="pointer-events-none absolute inset-0 z-[4]">

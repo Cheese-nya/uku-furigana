@@ -41,11 +41,14 @@ import type { OcrFigureBox, OcrPageResult } from './ocrTypes';
 import {
   defaultCoverEncoder,
   extractPageImages,
+  hasInvisibleTranscript,
+  hasUncoveredLargeRasterImage,
   type EncodedImage,
   type PdfImageExtractionOptions,
   type PdfImageItem,
   type PdfImagePageLike,
 } from './pdfImageExtractor';
+import { groupPdfTextContent, keepOcrOutsidePdfText } from './pdfReaderUtils';
 import { sanitizeText } from './textSanitize';
 
 export interface PdfTextItem {
@@ -620,29 +623,34 @@ function emptyPdfOcrPageResult(pageIndex: number): OcrPageResult {
   };
 }
 
-async function pageHasImagePaintOps(
+async function probePdfPageScanStatus(
   page: PdfPageLike,
+  pageSize: { width: number; height: number },
+  textCoverageBoxesPct: ReadonlyArray<{ xPct: number; yPct: number; widthPct: number; heightPct: number }>,
   options: PdfImportOptions,
-): Promise<boolean> {
-  if (!page.getOperatorList) return false;
-  let ops = options.ops;
+): Promise<{ hasImageOp: boolean; invisibleTranscript: boolean; hasUncoveredImage: boolean }> {
+  if (!page.getOperatorList) {
+    return { hasImageOp: false, invisibleTranscript: false, hasUncoveredImage: false };
+  }
+  let ops = options.ops as Partial<Record<string, number>> | undefined;
   if (!ops) {
     try {
       installPdfJsCompat();
       const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-      ops = pdfjs.OPS as unknown as PdfImageExtractionOptions['ops'];
+      ops = pdfjs.OPS as unknown as Partial<Record<string, number>>;
     } catch {
-      return false;
+      return { hasImageOp: false, invisibleTranscript: false, hasUncoveredImage: false };
     }
   }
-  if (!ops) return false;
+  if (!ops) return { hasImageOp: false, invisibleTranscript: false, hasUncoveredImage: false };
   let operatorList: { fnArray: number[]; argsArray: unknown[][] };
   try {
     operatorList = await page.getOperatorList();
   } catch {
-    return false;
+    return { hasImageOp: false, invisibleTranscript: false, hasUncoveredImage: false };
   }
   const { paintImageXObject, paintJpegXObject, paintInlineImageXObject } = ops;
+  let hasImageOp = false;
   for (let i = 0; i < operatorList.fnArray.length; i += 1) {
     const fn = operatorList.fnArray[i];
     if (
@@ -650,10 +658,24 @@ async function pageHasImagePaintOps(
       || (paintJpegXObject !== undefined && fn === paintJpegXObject)
       || (paintInlineImageXObject !== undefined && fn === paintInlineImageXObject)
     ) {
-      return true;
+      hasImageOp = true;
+      break;
     }
   }
-  return false;
+  if (!hasImageOp) return { hasImageOp: false, invisibleTranscript: false, hasUncoveredImage: false };
+  const invisibleTranscript = hasInvisibleTranscript(ops, operatorList);
+  const hasUncoveredImage = invisibleTranscript
+    ? true
+    : hasUncoveredLargeRasterImage(ops, operatorList, pageSize, textCoverageBoxesPct);
+  return { hasImageOp: true, invisibleTranscript, hasUncoveredImage };
+}
+
+async function pageHasImagePaintOps(
+  page: PdfPageLike,
+  options: PdfImportOptions,
+): Promise<boolean> {
+  const probe = await probePdfPageScanStatus(page, { width: 1, height: 1 }, [], options);
+  return probe.hasImageOp;
 }
 
 async function defaultOcrPageRenderer(
@@ -1355,10 +1377,11 @@ export async function importPdf(
     throw new ScannedPdfError();
   }
 
-  // Pass 2 (text-layer & hybrid PDFs): extract illustrations on normal pages, and OCR sparse
-  // image pages first so raw scan images are never redundantly decoded/encoded when OCR replaces them.
+  // Pass 2 (text-layer & hybrid PDFs): extract illustrations on normal pages, and OCR sparse,
+  // invisible-transcript, or mixed scan pages.
   const ocrParagraphsByPage = new Map<number, string[]>();
   const ocrSucceededPages = new Set<number>();
+  const ocrReplacedPages = new Set<number>();
   const hybridOcrPages: Array<{ pageKey: string; pageResult: OcrPageResult }> = [];
   let hybridOcrLowConfidence = false;
   let hybridOcrFailed = 0;
@@ -1397,6 +1420,7 @@ export async function importPdf(
           if (ocrChars >= 10 && ocrParagraphs.length > 0) {
             ocrParagraphsByPage.set(pageIndex, ocrParagraphs);
             ocrSucceededPages.add(pageIndex);
+            ocrReplacedPages.add(pageIndex);
             hybridOcrPages.push({
               pageKey: `pdf:page:${pageIndex + 1}`,
               pageResult: { ...result, pageIndex },
@@ -1425,17 +1449,96 @@ export async function importPdf(
           imagesFailed += extracted.failed;
         }
       } else {
-        throwIfAborted(options.signal);
-        report(options, { stage: 'images', current: pageIndex + 1, total: doc.numPages });
-        const extracted = await extractPageImages(page, pageIndex, pageViewportSize, {
-          signal: options.signal,
-          encodeImage: options.encodeImage,
-          ops: options.ops,
-          pageTextChars: pageChars,
-          seen: seenImages,
+        const pageLines = visualLines.filter(line => line.pageIndex === pageIndex);
+        const pageCoveragePct = pageLines.map(line => {
+          const w = Math.max(line.height, (line.endX ?? line.x) - line.x);
+          const h = Math.max(4, line.height);
+          return {
+            xPct: Math.max(0, Math.min(100, (line.x / pageViewportSize.width) * 100)),
+            yPct: Math.max(0, Math.min(100, ((pageViewportSize.height - line.y - h) / pageViewportSize.height) * 100)),
+            widthPct: Math.max(0.2, Math.min(100, (w / pageViewportSize.width) * 100)),
+            heightPct: Math.max(0.2, Math.min(100, (h / pageViewportSize.height) * 100)),
+          };
         });
-        extractedImages.push(...extracted.images);
-        imagesFailed += extracted.failed;
+        const scanProbe = canUseOcr
+          ? await probePdfPageScanStatus(page, pageViewportSize, pageCoveragePct, options)
+          : { hasImageOp: false, invisibleTranscript: false, hasUncoveredImage: false };
+
+        let handledInvisibleScan = false;
+        if (canUseOcr && scanProbe.invisibleTranscript) {
+          sparseOcrAttempted += 1;
+          report(options, {
+            stage: 'ocr',
+            current: sparseOcrAttempted,
+            total: Math.max(sparseOcrAttempted, potentialSparseCount),
+          });
+          try {
+            const result = await recognizePdfPage(page, pageIndex, pageViewportSize, options, ocrSettings.filterRuby);
+            const pageDoc = reconstructOcrDocument([result], { filterRuby: ocrSettings.filterRuby });
+            const ocrParagraphs = pageDoc.text.split('\n').filter(line => line.trim().length > 0);
+            if (ocrParagraphs.length > 0) {
+              ocrParagraphsByPage.set(pageIndex, ocrParagraphs);
+              ocrSucceededPages.add(pageIndex);
+              ocrReplacedPages.add(pageIndex);
+              hybridOcrPages.push({
+                pageKey: `pdf:page:${pageIndex + 1}`,
+                pageResult: { ...result, pageIndex },
+              });
+              handledInvisibleScan = true;
+              if (pageDoc.warnings.some(w => w.code === 'ocr-low-confidence')) hybridOcrLowConfidence = true;
+            }
+          } catch (error) {
+            if (error instanceof ImportError && error.code === 'cancelled') throw error;
+            if (options.signal?.aborted) throw new ImportError('cancelled', 'Import cancelled');
+            hybridOcrFailed += 1;
+          }
+        } else if (canUseOcr && scanProbe.hasUncoveredImage) {
+          try {
+            const content = await page.getTextContent({ includeMarkedContent: true });
+            const grouped = groupPdfTextContent(
+              content.items,
+              content.styles,
+              pageViewportSize.width,
+              pageViewportSize.height,
+            );
+            const result = await recognizePdfPage(page, pageIndex, pageViewportSize, options, ocrSettings.filterRuby);
+            const outsideBoxes = result.boxes.flatMap(box => keepOcrOutsidePdfText(box, result, grouped.groups));
+            if (outsideBoxes.length > 0) {
+              hybridOcrPages.push({
+                pageKey: `pdf:page:${pageIndex + 1}`,
+                pageResult: { ...result, pageIndex },
+              });
+              const outsideDoc = reconstructOcrDocument(
+                [{ ...result, boxes: outsideBoxes }],
+                { filterRuby: ocrSettings.filterRuby },
+              );
+              const outsideParagraphs = outsideDoc.text.split('\n').filter(line => line.trim().length > 0);
+              const outsideChars = outsideDoc.text.replace(/\s+/g, '').length;
+              if (outsideChars >= 4 && outsideParagraphs.length > 0) {
+                ocrParagraphsByPage.set(pageIndex, outsideParagraphs);
+                ocrSucceededPages.add(pageIndex);
+              }
+            }
+          } catch (error) {
+            if (error instanceof ImportError && error.code === 'cancelled') throw error;
+            if (options.signal?.aborted) throw new ImportError('cancelled', 'Import cancelled');
+            hybridOcrFailed += 1;
+          }
+        }
+
+        if (!handledInvisibleScan) {
+          throwIfAborted(options.signal);
+          report(options, { stage: 'images', current: pageIndex + 1, total: doc.numPages });
+          const extracted = await extractPageImages(page, pageIndex, pageViewportSize, {
+            signal: options.signal,
+            encodeImage: options.encodeImage,
+            ops: options.ops,
+            pageTextChars: pageChars,
+            seen: seenImages,
+          });
+          extractedImages.push(...extracted.images);
+          imagesFailed += extracted.failed;
+        }
       }
     } finally {
       if (page !== firstPage) {
@@ -1450,8 +1553,8 @@ export async function importPdf(
 
   // Measure body type away from the outer margins: a short page can carry more running-head and
   // folio lines than body lines, and counting those would make the body look smaller than it is.
-  const activeVisualLines = ocrSucceededPages.size > 0
-    ? visualLines.filter(line => !ocrSucceededPages.has(line.pageIndex))
+  const activeVisualLines = ocrReplacedPages.size > 0
+    ? visualLines.filter(line => !ocrReplacedPages.has(line.pageIndex))
     : visualLines;
   const pageHeightForCleanup = bodyGlyphHeight(
     activeVisualLines

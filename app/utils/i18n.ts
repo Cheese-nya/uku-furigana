@@ -744,6 +744,17 @@ export interface Translations {
   toolsOcrCacheStatus: string;
   toolsOcrCacheNotDownloaded: string;
   toolsOcrClearCache: string;
+  toolsOcrPrecision: string;
+  toolsOcrPrecisionHint: string;
+  toolsOcrPrecisionDownload: string;
+  toolsOcrPrecisionDownloading: string;
+  toolsOcrPrecisionVerifying: string;
+  toolsOcrPrecisionCancel: string;
+  toolsOcrPrecisionReady: string;
+  toolsOcrPrecisionDelete: string;
+  toolsOcrPrecisionUnverified: string;
+  toolsOcrPrecisionWebHint: string;
+  toolsOcrPrecisionError: string;
   libPixivImportError: string;
 
   // Book Metadata Gear Modal
@@ -1554,6 +1565,17 @@ export const translations: Record<Locale, Translations> = {
     toolsOcrCacheStatus: '离线模型缓存：{size} MB',
     toolsOcrCacheNotDownloaded: '离线模型未缓存（约 150 MB，首次识别时下载）',
     toolsOcrClearCache: '清理缓存',
+    toolsOcrPrecision: '高精度字级定位（桌面增强）',
+    toolsOcrPrecisionHint: '针对斜行、密排或带原书振假名的难点行按需精修每个汉字位置（每页仅本地精算问题区域）。',
+    toolsOcrPrecisionDownload: '下载高精度定位模型（约 234 MB）',
+    toolsOcrPrecisionDownloading: '正在下载高精度定位模型：{percent}%',
+    toolsOcrPrecisionVerifying: '正在校验模型完整性…',
+    toolsOcrPrecisionCancel: '取消下载',
+    toolsOcrPrecisionReady: '高精度定位模型已就绪（离线可用，{size} MB）',
+    toolsOcrPrecisionDelete: '移除模型',
+    toolsOcrPrecisionUnverified: '当前桌面平台尚未验证高精度定位模型，暂不可下载。',
+    toolsOcrPrecisionWebHint: '高精度字级定位模型仅桌面版支持按需离线下载。',
+    toolsOcrPrecisionError: '模型下载失败：{error}',
     libPixivImportError: 'Pixiv 导入失败',
 
     // Book Metadata Gear Modal
@@ -2360,6 +2382,17 @@ export const translations: Record<Locale, Translations> = {
     toolsOcrCacheStatus: 'Offline model cache: {size} MB',
     toolsOcrCacheNotDownloaded: 'Offline models not cached (~150 MB on first use)',
     toolsOcrClearCache: 'Clear cache',
+    toolsOcrPrecision: 'Precision glyph alignment (Desktop)',
+    toolsOcrPrecisionHint: 'Refines kanji boxes on skewed, dense, or ruby-heavy lines per active page.',
+    toolsOcrPrecisionDownload: 'Download precision model (~234 MB)',
+    toolsOcrPrecisionDownloading: 'Downloading precision model: {percent}%',
+    toolsOcrPrecisionVerifying: 'Verifying precision model checksum…',
+    toolsOcrPrecisionCancel: 'Cancel download',
+    toolsOcrPrecisionReady: 'Precision model ready offline ({size} MB)',
+    toolsOcrPrecisionDelete: 'Remove model',
+    toolsOcrPrecisionUnverified: 'Precision model is not yet verified for this desktop platform.',
+    toolsOcrPrecisionWebHint: 'On-demand precision glyph model is available in the desktop app.',
+    toolsOcrPrecisionError: 'Precision model download failed: {error}',
     libPixivImportError: 'Pixiv import failed',
 
     // Book Metadata Gear Modal

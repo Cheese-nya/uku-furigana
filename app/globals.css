@@ -975,14 +975,19 @@ html[data-glass-busy] .glass { -webkit-backdrop-filter: blur(12px) saturate(180%
   overflow: hidden;
 }
 
+/* Keep the embedded transcript usable until the scan has a recognized text layer. */
+.uku-pdf-page[data-searchable-scan]:has(.uku-ocr-box) .uku-pdf-ruby-layer {
+  visibility: hidden;
+}
+
 .uku-pdf-reading {
   position: absolute;
   display: block;
   white-space: nowrap;
   font-family: system-ui, "Noto Sans JP", sans-serif;
-  font-weight: 500;
+  font-weight: 650;
   line-height: 1;
-  color: #322f2b;
+  color: #162f4b;
   background: transparent;
   transform: translateX(-50%);
 }
@@ -1041,44 +1046,58 @@ html[data-glass-busy] .glass { -webkit-backdrop-filter: blur(12px) saturate(180%
 
 .uku-ocr-token {
   position: absolute;
-  inset-block: 0;
+  inset-block-start: 50%;
+  text-orientation: upright;
+  transform-origin: top left;
+  font-family: system-ui, "Noto Sans JP", sans-serif;
   text-shadow: none;
 }
 
-.uku-ocr-token ruby {
-  display: block;
-  inline-size: 100%;
-  block-size: 100%;
-}
-
-.uku-ocr-token rt {
+.uku-ocr-reading {
   position: absolute;
   display: block;
-  inset-inline-start: 50%;
   inline-size: max-content;
-  color: #303036;
+  color: #162f4b;
   background: transparent;
-  font-family: -apple-system, BlinkMacSystemFont, "Noto Sans JP", sans-serif;
-  font-weight: 500;
+  font-family: system-ui, "Noto Sans JP", sans-serif;
+  font-weight: 650;
   line-height: 1;
-  text-shadow: 0 0 1px rgb(255 255 255 / 80%);
   transform: translateX(-50%);
   pointer-events: none;
   user-select: none;
 }
 
-[data-reader-theme="night"] .uku-pdf-page .uku-ocr-token rt,
-.dark section:not([data-reader-theme]) .uku-pdf-page .uku-ocr-token rt {
-  color: #e2ded7;
-  text-shadow: none;
+.uku-ocr-reading rt {
+  display: block;
+  font: inherit;
+  color: inherit;
+  background: transparent;
 }
 
-.uku-ocr-box-vertical .uku-ocr-token rt {
+.uku-ocr-unplaced-word {
+  position: absolute;
+  inset-block-end: 2%;
+  block-size: 2px;
+  border-radius: 1px;
+  background: rgb(22 47 75 / 32%);
+  pointer-events: none;
+}
+
+[data-reader-theme="night"] .uku-pdf-page .uku-ocr-reading,
+.dark section:not([data-reader-theme]) .uku-pdf-page .uku-ocr-reading {
+  color: #e2ded7;
+}
+
+[data-reader-theme="night"] .uku-ocr-unplaced-word,
+.dark section:not([data-reader-theme]) .uku-ocr-unplaced-word {
+  background: rgb(226 222 215 / 36%);
+}
+
+.uku-ocr-box-vertical .uku-ocr-reading {
   transform: translateY(-50%);
 }
 
 .uku-ocr-token::selection,
-.uku-ocr-token *::selection,
 .uku-ocr-search-hit {
   background: rgb(255 209 71 / 40%);
   color: transparent;

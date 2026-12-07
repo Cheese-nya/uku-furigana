@@ -7,6 +7,8 @@ import type { OcrEngineUsed, OcrPageResult, OcrProgress, OcrRawBox } from './ocr
 
 let ocrClientModulePromise: Promise<typeof import('./ocrClient')> | null = null;
 let loadedOcrClientModule: typeof import('./ocrClient') | null = null;
+let precisionClientModulePromise: Promise<typeof import('./precisionOcrClient')> | null = null;
+let loadedPrecisionClientModule: typeof import('./precisionOcrClient') | null = null;
 
 async function getLazyOcrClientModule() {
   if (!ocrClientModulePromise) {
@@ -85,6 +87,7 @@ function toVisionPageResult(data: NativeOcrResponse, elapsedFallbackMs: number):
     vertical: typeof box.vertical === 'boolean' ? box.vertical : (Number(box.height) || 0) > (Number(box.width) || 0) * 1.15,
   }));
   return {
+    recognitionVersion: 'apple-vision-1',
     pageWidth: Number(data.width) || 0,
     pageHeight: Number(data.height) || 0,
     boxes,
@@ -335,6 +338,7 @@ export async function recognizePagesWithService(
 
 export function releaseOcrResources(): void {
   loadedOcrClientModule?.getOcrWorkerClient().release();
+  loadedPrecisionClientModule?.getLoadedPrecisionOcrClient()?.release();
 }
 
 /** Older cache entries and native OCR provide line boxes without glyph positions. */
@@ -346,4 +350,26 @@ export function attachOcrGlyphLayout(result: OcrPageResult, canvas: HTMLCanvasEl
   } catch {
     return result;
   }
+}
+
+/**
+ * Refine only the active original page using the desktop on-demand precision detector.
+ * The caller keeps the already visible standard layout on cancellation or failure.
+ */
+export async function refineReaderOcrLayout(
+  result: OcrPageResult,
+  canvas: HTMLCanvasElement,
+  signal: AbortSignal,
+): Promise<OcrPageResult> {
+  throwIfAborted(signal);
+  const pixels = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
+  if (!pixels || !result.boxes.length) return result;
+  if (!precisionClientModulePromise) {
+    precisionClientModulePromise = import('./precisionOcrClient').then(mod => {
+      loadedPrecisionClientModule = mod;
+      return mod;
+    });
+  }
+  const { getPrecisionOcrClient } = await precisionClientModulePromise;
+  return getPrecisionOcrClient().refinePage(pixels.data, pixels.width, pixels.height, result, { signal });
 }

@@ -23,6 +23,7 @@ import { IconBookmark, IconChevronLeft, IconList, IconRead, IconRuby, IconTextFo
 import { TocCard, type TocCardTab } from './TocCard';
 import { logEvent } from '../utils/appLog';
 import { LookupCard, type LookupState } from './LookupCard';
+import type { OcrLookupReadingHint } from './OriginalPageOcr';
 import { ReaderLine, bilingualSignature } from './ReaderLine';
 import { useBilingual } from '../hooks/useBilingual';
 import { useReaderTranslationAnchor } from '../hooks/useReaderTranslationAnchor';
@@ -132,7 +133,14 @@ export function ReaderPanel({
   const setCapsule = useCallback((node: HTMLDivElement | null) => { capsuleRef(node); setCapsuleNode(node); }, [capsuleRef]);
   const floatingTranslation = useFloatingTranslation();
   const isVertical = prefs.writingMode === 'vertical';
-  const [lookup, setLookup] = useState<{ state: LookupState; line: number; start: number; end: number; anchor: HTMLElement | null } | null>(null);
+  const [lookup, setLookup] = useState<{
+    state: LookupState;
+    line: number;
+    start: number;
+    end: number;
+    anchor: HTMLElement | null;
+    source?: 'ocr' | 'pdf';
+  } | null>(null);
   const [searchHighlight, setSearchHighlight] = useState<{ line: number; start: number; end: number } | null>(null);
   const lookupSeq = useRef(0);
   const lookupClosedAt = useRef(0);
@@ -631,27 +639,34 @@ export function ReaderPanel({
     setLookup(null);
   }, []);
 
-  const lookUp = useCallback((lineIndex: number, text: string, offset: number, anchor: HTMLElement) => {
+  const lookUp = useCallback((
+    lineIndex: number,
+    text: string,
+    offset: number,
+    anchor: HTMLElement,
+    source?: 'ocr' | 'pdf',
+    readingHint?: OcrLookupReadingHint,
+  ) => {
     if (!tools) return;
     const seq = ++lookupSeq.current;
     const query = text.slice(offset, offset + 1);
-    setLookup({ state: { status: 'loading', query }, line: lineIndex, start: offset, end: offset + 1, anchor });
+    setLookup({ state: { status: 'loading', query, readingHint }, line: lineIndex, start: offset, end: offset + 1, anchor, source });
     const still = () => seq === lookupSeq.current;
     tools.lookup(text, offset, progress => {
-      if (still()) setLookup(current => current && { ...current, state: { status: 'loading', query, progress } });
-    }).then(result => {
+      if (still()) setLookup(current => current && { ...current, state: { status: 'loading', query, progress, readingHint } });
+    }, source).then(result => {
       if (!still()) return;
-      if (!result) { setLookup(current => current && { ...current, state: { status: 'missing', query } }); return; }
-      setLookup(current => current && { ...current, start: result.start, end: result.end, state: { status: 'done', result } });
+      if (!result) { setLookup(current => current && { ...current, state: { status: 'missing', query, readingHint } }); return; }
+      setLookup(current => current && { ...current, start: result.start, end: result.end, state: { status: 'done', result, readingHint } });
     }).catch((errorValue: unknown) => {
       logEvent('error', 'lookup', `lookup failed: ${errorValue instanceof Error ? errorValue.message : String(errorValue)}`);
-      if (still()) setLookup(current => current && { ...current, state: { status: 'error', query, error: errorValue instanceof Error ? errorValue.message : String(errorValue) } });
+      if (still()) setLookup(current => current && { ...current, state: { status: 'error', query, error: errorValue instanceof Error ? errorValue.message : String(errorValue), readingHint } });
     });
   }, [tools]);
 
   // Resolve matching token index inside lookup line for in-reader ruby correction.
   const lookupEditHandler = useMemo(() => {
-    if (!lookup || !onEditToken) return undefined;
+    if (!lookup || lookup.source === 'ocr' || !onEditToken) return undefined;
     const line = lines[lookup.line];
     if (!line) return undefined;
     let offset = 0;
@@ -794,9 +809,9 @@ export function ReaderPanel({
               setChapter(chapterOf(info.lineIndex));
               onUpdateProgress(chapterOf(info.lineIndex), info.lineIndex, info.totalLines);
             }}
-            onLookup={(text, offset, anchor) => {
+            onLookup={(text, offset, anchor, source, readingHint) => {
               if (lookup || Date.now() - lookupClosedAt.current < 350) { if (lookup) closeLookup(); return; }
-              lookUp(currentLine, text, offset, anchor);
+              lookUp(currentLine, text, offset, anchor, source, readingHint);
             }}
             onTapCanvas={() => {
               if (lookup || Date.now() - lookupClosedAt.current < 350) { if (lookup) closeLookup(); return; }
@@ -806,7 +821,7 @@ export function ReaderPanel({
             onLoadFailed={() => {
               setSourceState({ bookId: book.bookId, status: 'error' });
             }}
-            onSwitchToReflow={() => setViewMode('reflow')}
+            onSwitchToReflow={book.content ? () => setViewMode('reflow') : undefined}
             renderPageOverlay={renderPdfPageOverlay}
             t={t}
           />
@@ -830,9 +845,9 @@ export function ReaderPanel({
               setChapter(info.chapterIndex);
               onUpdateProgress(info.chapterIndex, info.lineIndex, info.totalLines);
             }}
-            onLookup={(text, offset, anchor) => {
+            onLookup={(text, offset, anchor, source, readingHint) => {
               if (lookup || Date.now() - lookupClosedAt.current < 350) { if (lookup) closeLookup(); return; }
-              lookUp(currentLine, text, offset, anchor);
+              lookUp(currentLine, text, offset, anchor, source, readingHint);
             }}
             onTapCanvas={() => {
               if (lookup || Date.now() - lookupClosedAt.current < 350) { if (lookup) closeLookup(); return; }
@@ -856,7 +871,7 @@ export function ReaderPanel({
             onLoadFailed={() => {
               setSourceState({ bookId: book.bookId, status: 'error' });
             }}
-            onSwitchToReflow={() => setViewMode('reflow')}
+            onSwitchToReflow={book.content ? () => setViewMode('reflow') : undefined}
             onSpineRendered={onEpubSpineRendered}
             renderImageOverlay={renderEpubImageOverlay}
             t={t}

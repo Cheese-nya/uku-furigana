@@ -10,8 +10,15 @@ import type { TranslationSettings } from '../utils/translation';
 import { llmNeedsApiKey } from '../utils/translation';
 import { getOcrModelStore, type OcrModelCacheStatus } from '../utils/ocrModelStore';
 import { isAppleVisionAvailable } from '../utils/ocrService';
-import { loadOcrSettings, saveOcrSettings } from '../utils/ocrSettings';
+import { loadOcrSettings, saveOcrSettings, watchOcrSettings } from '../utils/ocrSettings';
 import type { OcrEnginePreference, OcrSettings } from '../utils/ocrTypes';
+import {
+  cancelPrecisionModelDownload,
+  deletePrecisionModel,
+  getPrecisionModelStatus,
+  startPrecisionModelDownload,
+  type PrecisionModelStatus,
+} from '../utils/precisionModelClient';
 import { LlmFields } from './LlmFields';
 
 export interface ReadingToolsSheetProps {
@@ -65,10 +72,16 @@ export function ReadingToolsSheet({
   const [ocrSettings, setOcrSettings] = useState<OcrSettings>(() => loadOcrSettings());
   const [appleVisionAvailable, setAppleVisionAvailable] = useState(false);
   const [ocrCacheStatus, setOcrCacheStatus] = useState<OcrModelCacheStatus | null>(null);
+  const [precisionStatus, setPrecisionStatus] = useState<PrecisionModelStatus | null>(null);
+  const [precisionBusy, setPrecisionBusy] = useState(false);
+  const [precisionError, setPrecisionError] = useState('');
 
   useEffect(() => {
     if (!open) return;
     let active = true;
+    const stopWatch = watchOcrSettings(next => {
+      if (active) setOcrSettings(next);
+    });
     void isAppleVisionAvailable().then(available => {
       if (active) setAppleVisionAvailable(available);
     }).catch(() => {
@@ -79,8 +92,31 @@ export function ReadingToolsSheet({
     }).catch(() => {
       if (active) setOcrCacheStatus(null);
     });
-    return () => { active = false; };
+    void getPrecisionModelStatus().then(status => {
+      if (active) setPrecisionStatus(status);
+    }).catch(() => {
+      if (active) setPrecisionStatus(null);
+    });
+    return () => {
+      active = false;
+      stopWatch();
+    };
   }, [open]);
+
+  const precisionActive = precisionStatus?.phase === 'downloading' || precisionStatus?.phase === 'verifying';
+  useEffect(() => {
+    if (!open || !precisionActive) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void getPrecisionModelStatus().then(status => {
+        if (active) setPrecisionStatus(status);
+      }).catch(() => undefined);
+    }, 600);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [open, precisionActive]);
 
   const updateOcr = (patch: Partial<OcrSettings>) => {
     const next = { ...ocrSettings, ...patch };
@@ -303,6 +339,104 @@ export function ReadingToolsSheet({
             className="switch reading-tools-switch shrink-0 origin-right scale-[.85]"
             onClick={() => updateOcr({ autoOcrScannedPdf: !ocrSettings.autoOcrScannedPdf })}
           ><i /></button>
+        </div>
+        <div className="mt-2 border-t border-[var(--sep)] pt-2">
+          <div className="flex min-h-[40px] items-center justify-between gap-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium text-[var(--label)]">{t.toolsOcrPrecision}</div>
+              <div className="text-xs leading-normal text-[var(--label-3)]">{t.toolsOcrPrecisionHint}</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={ocrSettings.preciseGlyphAlignment && precisionStatus?.phase === 'ready'}
+              aria-label={t.toolsOcrPrecision}
+              disabled={precisionStatus?.phase !== 'ready'}
+              className="switch reading-tools-switch shrink-0 origin-right scale-[.85] disabled:opacity-45"
+              onClick={() => updateOcr({ preciseGlyphAlignment: !ocrSettings.preciseGlyphAlignment })}
+            ><i /></button>
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--label-2)]">
+            {!precisionStatus?.supported ? (
+              <span className="min-w-0 flex-1 break-words leading-snug text-[var(--label-3)]">{t.toolsOcrPrecisionWebHint}</span>
+            ) : precisionStatus.phase === 'unverified' ? (
+              <span className="min-w-0 flex-1 break-words leading-snug text-[var(--label-3)]">{t.toolsOcrPrecisionUnverified}</span>
+            ) : precisionStatus.phase === 'ready' ? (
+              <>
+                <span className="min-w-0 flex-1 break-words leading-snug">
+                  {fill(t.toolsOcrPrecisionReady, { size: Math.max(1, Math.round(precisionStatus.totalBytes / (1024 * 1024))) })}
+                </span>
+                <button
+                  type="button"
+                  className="btn shrink-0 !h-7 !px-2.5 text-xs"
+                  disabled={precisionBusy}
+                  onClick={async () => {
+                    setPrecisionBusy(true);
+                    setPrecisionError('');
+                    try {
+                      if (ocrSettings.preciseGlyphAlignment) updateOcr({ preciseGlyphAlignment: false });
+                      setPrecisionStatus(await deletePrecisionModel());
+                    } catch (error) {
+                      setPrecisionError(error instanceof Error ? error.message : String(error));
+                    } finally {
+                      setPrecisionBusy(false);
+                    }
+                  }}
+                >
+                  {t.toolsOcrPrecisionDelete}
+                </button>
+              </>
+            ) : precisionStatus.phase === 'downloading' || precisionStatus.phase === 'verifying' ? (
+              <>
+                <span className="min-w-0 flex-1 break-words leading-snug">
+                  {precisionStatus.phase === 'verifying'
+                    ? t.toolsOcrPrecisionVerifying
+                    : fill(t.toolsOcrPrecisionDownloading, { percent: Math.round(precisionStatus.progress * 100) })}
+                </span>
+                <button
+                  type="button"
+                  className="btn shrink-0 !h-7 !px-2.5 text-xs"
+                  disabled={precisionBusy}
+                  onClick={async () => {
+                    setPrecisionBusy(true);
+                    try {
+                      setPrecisionStatus(await cancelPrecisionModelDownload());
+                    } finally {
+                      setPrecisionBusy(false);
+                    }
+                  }}
+                >
+                  {t.toolsOcrPrecisionCancel}
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn shrink-0 !h-7 !px-2.5 text-xs"
+                  disabled={precisionBusy}
+                  onClick={async () => {
+                    setPrecisionBusy(true);
+                    setPrecisionError('');
+                    try {
+                      setPrecisionStatus(await startPrecisionModelDownload());
+                    } catch (error) {
+                      setPrecisionError(error instanceof Error ? error.message : String(error));
+                    } finally {
+                      setPrecisionBusy(false);
+                    }
+                  }}
+                >
+                  {t.toolsOcrPrecisionDownload}
+                </button>
+                {(precisionError || precisionStatus.error) && (
+                  <span role="alert" className="min-w-0 flex-1 break-words text-[var(--danger)]">
+                    {fill(t.toolsOcrPrecisionError, { error: precisionError || precisionStatus.error || 'unknown' })}
+                  </span>
+                )}
+              </>
+            )}
+          </div>
         </div>
         {ocrCacheStatus && !ocrCacheStatus.bundled && (
           <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--sep)] pt-2 text-xs text-[var(--label-2)]">

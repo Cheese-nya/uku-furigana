@@ -342,6 +342,27 @@ export function parseDeimOutput(
   return raw.filter((_, idx) => !suppressed.has(idx));
 }
 
+export const NDLOCR_RECOGNITION_VERSION = 'ndlocr-v2-ruby-1';
+
+/** PARSeq reads one line. A layout block already localized as lines is not another line. */
+export function recognitionRegions(detections: DeimDetection[]): DeimDetection[] {
+  const lines = detections.filter(det => det.className.startsWith('line_'));
+  return detections.filter(region => {
+    if (region.className !== 'text_block') return true;
+    const [x1, y1, x2, y2] = region.box;
+    let contained = 0;
+    for (const line of lines) {
+      const [left, top, right, bottom] = line.box;
+      const w = Math.max(0, Math.min(x2, right) - Math.max(x1, left));
+      const h = Math.max(0, Math.min(y2, bottom) - Math.max(y1, top));
+      const intersection = w * h;
+      if (intersection < (right - left) * (bottom - top) * 0.85) continue;
+      if (++contained >= 2 || intersection >= (x2 - x1) * (y2 - y1) * 0.85) return false;
+    }
+    return true;
+  });
+}
+
 export function routeParseqTier(predCharCount: number): Exclude<OcrModelKey, 'deim'> {
   const bucket = Math.round(predCharCount);
   if (bucket === 3) return 'parseq30';

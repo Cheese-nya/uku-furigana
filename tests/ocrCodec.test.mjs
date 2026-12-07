@@ -13,8 +13,10 @@ const {
   detectionToRawBox,
   detectDeimPageVertical,
   extractLineCropRgba,
+  NDLOCR_RECOGNITION_VERSION,
   normalizeOcrJapaneseText,
   cleanParseqJapaneseSpaces,
+  recognitionRegions,
 } = loadTypescript('../app/utils/ndlocrCodec.ts');
 
 /** Naive reference implementation of DEIM preprocess for numerical equivalence checks. */
@@ -462,4 +464,16 @@ test('normalizeOcrJapaneseText cleans CJK/punctuation spaces, preserves ASCII sp
   assert.equal(normalizeOcrJapaneseText('A|B | C'), 'A|B | C');
   assert.equal(normalizeOcrJapaneseText('　吾輩 は 猫 で ある 。'), '　吾輩は猫である。');
   assert.equal(cleanParseqJapaneseSpaces('これ は 、 テスト です 。'), 'これは、テストです。');
+});
+
+test('recognitionRegions skips text_block regions already covered by line_* detections and keeps ruby/orphan blocks', () => {
+  assert.equal(NDLOCR_RECOGNITION_VERSION, 'ndlocr-v2-ruby-1');
+  const line1 = { classIndex: 1, className: 'line_main', role: 'main', confidence: 0.95, box: [100, 100, 140, 400], predCharCount: 3, vertical: true };
+  const line2 = { classIndex: 1, className: 'line_main', role: 'main', confidence: 0.94, box: [60, 100, 100, 400], predCharCount: 3, vertical: true };
+  const redundantBlock = { classIndex: 0, className: 'text_block', role: 'main', confidence: 0.9, box: [58, 98, 142, 402], predCharCount: 1, vertical: true };
+  const orphanBlock = { classIndex: 0, className: 'text_block', role: 'main', confidence: 0.88, box: [250, 100, 320, 400], predCharCount: 2, vertical: true };
+  const rubyBlock = { classIndex: 5, className: 'block_rubi', role: 'ruby', confidence: 0.86, box: [142, 120, 156, 200], predCharCount: 3, vertical: true };
+
+  const kept = recognitionRegions([line1, line2, redundantBlock, orphanBlock, rubyBlock]);
+  assert.deepEqual(kept.map(d => d.box), [line1.box, line2.box, orphanBlock.box, rubyBlock.box]);
 });

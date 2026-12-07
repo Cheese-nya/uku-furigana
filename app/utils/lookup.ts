@@ -149,3 +149,52 @@ export async function lookupAt(
   }
   return null;
 }
+
+const OCR_WORD_CHAR = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々〆〇ー]$/u;
+const MAX_OCR_WORD_LENGTH = 12;
+
+/** OCR boxes retain a full line or column, but their tokens can split a dictionary headword. */
+export async function lookupOcrAt(
+  text: string,
+  offset: number,
+  tokens: AnalyzedToken[],
+  find: (terms: string[]) => Promise<DictEntry[]>,
+): Promise<LookupResult | null> {
+  const regular = await lookupAt(text, offset, tokens, find);
+  const glyphs = Array.from(text);
+  const offsets = [0];
+  for (const glyph of glyphs) offsets.push(offsets[offsets.length - 1] + glyph.length);
+  const tap = offsets.findIndex(index => index > offset) - 1;
+  if (tap < 0 || !OCR_WORD_CHAR.test(glyphs[tap])) return regular;
+
+  const shortest = Math.max(2, (regular ? Array.from(regular.query).length : 0) + 1);
+  const starts = new Set(tokens.map(token => token.start));
+  const ends = new Set(tokens.map(token => token.end));
+  const candidates: Array<{ start: number; end: number; length: number; boundaries: number; term: string }> = [];
+  for (let i = tap; i >= 0 && tap - i < MAX_OCR_WORD_LENGTH && OCR_WORD_CHAR.test(glyphs[i]); i--) {
+    for (let j = tap; j < glyphs.length && j - i < MAX_OCR_WORD_LENGTH && OCR_WORD_CHAR.test(glyphs[j]); j++) {
+      const length = j - i + 1;
+      if (length < shortest) continue;
+      const start = offsets[i];
+      const end = offsets[j + 1];
+      candidates.push({ start, end, length, boundaries: Number(starts.has(start)) + Number(ends.has(end)), term: text.slice(start, end) });
+    }
+  }
+  if (!candidates.length) return regular;
+
+  // One dictionary read for the overlapping spans. Match exact headwords to avoid homophone substitutions.
+  const entries = await find(candidates.map(candidate => candidate.term));
+  const headwords = new Set(entries.map(entry => entry.term));
+  const best = candidates
+    .sort((a, b) => b.length - a.length || b.boundaries - a.boundaries || b.start - a.start)
+    .find(candidate => headwords.has(candidate.term));
+  if (!best) return regular;
+  return {
+    start: best.start,
+    end: best.end,
+    query: best.term,
+    lemma: best.term,
+    inflections: [],
+    entries: entries.filter(entry => entry.term === best.term).slice(0, 8),
+  };
+}

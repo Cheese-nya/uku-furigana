@@ -6,6 +6,7 @@ Bundles static Next.js export with built-in HTTP server & PyWebView Window mode.
 import sys
 import ntpath
 import os
+import platform
 import re
 import time
 import math
@@ -15,6 +16,7 @@ import hashlib
 import logging
 import subprocess
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 import json
@@ -48,6 +50,24 @@ MAX_OCR_CACHE_BODY_BYTES = 32 * 1024 * 1024
 BOOK_STORAGE_CHUNK = 64 * 1024
 VALID_BOOK_FORMATS = ('pdf', 'epub')
 FORBIDDEN_PAGE_KEYS = frozenset({'__proto__', 'constructor', 'prototype'})
+MAX_PREFERENCES_BODY_BYTES = 64 * 1024
+
+PRECISION_MODEL_ID = 'findtext-centernet-v1'
+PRECISION_MODEL_REVISION = 'c1061f171e1147ad25d619cbaad795606cc2df88'
+PRECISION_MODEL_FILENAME = 'TextDetector.quant.onnx'
+PRECISION_MODEL_URL = (
+    'https://huggingface.co/lithium0003/findtextCenterNet/resolve/'
+    f'{PRECISION_MODEL_REVISION}/{PRECISION_MODEL_FILENAME}'
+)
+PRECISION_MODEL_SIZE = 245386307
+PRECISION_MODEL_SHA256 = '0bbd5abf3c8561dff23547715bda2900b065e3a25a9296f4530e7ae97af73866'
+PRECISION_MODEL_LICENSE_TEXT = (
+    'findtextCenterNet (lithium0003/findtextCenterNet)\n'
+    f'Revision: {PRECISION_MODEL_REVISION}\n'
+    'License: MIT\n'
+    'Source: https://huggingface.co/lithium0003/findtextCenterNet\n'
+)
+VERIFIED_PRECISION_PLATFORMS = frozenset({'linux-x86_64'})
 
 
 def log_file(data_dir):
@@ -247,8 +267,10 @@ class DesktopBookStorage:
         root = Path(data_dir)
         self._sources_dir = root / 'sources'
         self._ocr_cache_dir = root / 'ocr-cache'
+        self._ocr_preferences_path = root / 'ocr-preferences.json'
         self._sources_lock = threading.Lock()
         self._ocr_lock = threading.Lock()
+        self._ocr_preferences_lock = threading.Lock()
         self._logger = logging.getLogger('uku.storage')
 
     def _source_paths(self, book_id):
@@ -452,10 +474,348 @@ class DesktopBookStorage:
             if book_dir.is_dir():
                 shutil.rmtree(book_dir, ignore_errors=True)
 
+    def load_ocr_precision(self):
+        with self._ocr_preferences_lock:
+            if not self._ocr_preferences_path.is_file():
+                return {'preciseGlyphAlignment': False}
+            try:
+                with self._ocr_preferences_path.open('r', encoding='utf-8') as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError):
+                return {'preciseGlyphAlignment': False}
+            if isinstance(data, dict) and isinstance(data.get('preciseGlyphAlignment'), bool):
+                return {'preciseGlyphAlignment': data['preciseGlyphAlignment']}
+            return {'preciseGlyphAlignment': False}
 
-def start_http_server(web_dir, port, ready_event, pixiv_session=None, data_dir=None):
+    def save_ocr_precision(self, enabled):
+        if not isinstance(enabled, bool):
+            raise ValueError('invalid-precision-setting')
+        payload = {'preciseGlyphAlignment': enabled}
+        with self._ocr_preferences_lock:
+            _atomic_write_json(self._ocr_preferences_path, payload)
+        return payload
+
+
+def precision_platform_info():
+    if sys.platform.startswith('linux'):
+        system_name = 'linux'
+    elif sys.platform == 'darwin':
+        system_name = 'darwin'
+    elif sys.platform == 'win32':
+        system_name = 'win32'
+    else:
+        system_name = sys.platform
+    machine = platform.machine().lower()
+    if machine in ('amd64', 'x86_64', 'x64'):
+        arch_name = 'x86_64'
+    elif machine in ('arm64', 'aarch64'):
+        arch_name = 'arm64'
+    else:
+        arch_name = machine or 'unknown'
+    platform_key = f'{system_name}-{arch_name}'
+    verified = platform_key in VERIFIED_PRECISION_PLATFORMS
+    experimental = os.environ.get('UKU_ENABLE_EXPERIMENTAL_PRECISION', '').strip() == '1'
+    return platform_key, verified, (verified or experimental)
+
+
+class PrecisionModelManager:
+    """On-demand desktop download, Range resume, SHA-256 verification, and serving of findtextCenterNet."""
+
+    def __init__(
+        self,
+        data_dir,
+        url=None,
+        expected_sha256=PRECISION_MODEL_SHA256,
+        expected_size=PRECISION_MODEL_SIZE,
+    ):
+        self._directory = Path(data_dir) / 'models' / PRECISION_MODEL_ID
+        self._weights_path = self._directory / 'weights.onnx'
+        self._partial_path = self._directory / 'weights.onnx.part'
+        self._verified_path = self._directory / 'verified.json'
+        self._license_path = self._directory / 'LICENSE.txt'
+        self._url = url or os.environ.get('UKU_PRECISION_MODEL_URL', '').strip() or PRECISION_MODEL_URL
+        self._expected_sha256 = expected_sha256
+        self._expected_size = int(expected_size)
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._thread = None
+        self._phase = None  # Active background phase ('downloading' | 'verifying' | 'error') or None
+        self._downloaded_bytes = 0
+        self._error = None
+        self._logger = logging.getLogger('uku.precision_model')
+
+    def _is_verified_on_disk(self):
+        if not self._weights_path.is_file():
+            return False
+        try:
+            if self._weights_path.stat().st_size != self._expected_size:
+                return False
+            if self._verified_path.is_file():
+                meta = json.loads(self._verified_path.read_text(encoding='utf-8'))
+                if (
+                    isinstance(meta, dict)
+                    and meta.get('sha256') == self._expected_sha256
+                    and meta.get('size') == self._expected_size
+                ):
+                    return True
+            if file_sha256(self._weights_path) == self._expected_sha256:
+                _atomic_write_json(
+                    self._verified_path,
+                    {
+                        'id': PRECISION_MODEL_ID,
+                        'revision': PRECISION_MODEL_REVISION,
+                        'filename': PRECISION_MODEL_FILENAME,
+                        'sha256': self._expected_sha256,
+                        'size': self._expected_size,
+                    },
+                )
+                return True
+        except (OSError, ValueError):
+            return False
+        return False
+
+    def _partial_size(self):
+        try:
+            if self._partial_path.is_file():
+                size = self._partial_path.stat().st_size
+                if 0 <= size < self._expected_size:
+                    return size
+        except OSError:
+            pass
+        return 0
+
+    def status(self):
+        platform_key, verified_platform, download_allowed = precision_platform_info()
+        with self._lock:
+            active_phase = self._phase
+            active_bytes = self._downloaded_bytes
+            active_error = self._error
+        if active_phase in ('downloading', 'verifying'):
+            total = self._expected_size
+            progress = min(1.0, active_bytes / total) if total > 0 else 0.0
+            return {
+                'supported': True,
+                'platformKey': platform_key,
+                'verifiedPlatform': verified_platform,
+                'downloadAllowed': download_allowed,
+                'phase': active_phase,
+                'downloadedBytes': active_bytes,
+                'totalBytes': total,
+                'progress': progress,
+            }
+        if self._is_verified_on_disk():
+            return {
+                'supported': True,
+                'platformKey': platform_key,
+                'verifiedPlatform': verified_platform,
+                'downloadAllowed': download_allowed,
+                'phase': 'ready',
+                'downloadedBytes': self._expected_size,
+                'totalBytes': self._expected_size,
+                'progress': 1.0,
+            }
+        if active_phase == 'error':
+            partial = self._partial_size()
+            progress = min(0.99, partial / self._expected_size) if self._expected_size > 0 else 0.0
+            payload = {
+                'supported': True,
+                'platformKey': platform_key,
+                'verifiedPlatform': verified_platform,
+                'downloadAllowed': download_allowed,
+                'phase': 'error',
+                'downloadedBytes': partial,
+                'totalBytes': self._expected_size,
+                'progress': progress,
+            }
+            if active_error:
+                payload['error'] = active_error
+            return payload
+        partial = self._partial_size()
+        phase = 'idle' if download_allowed else 'unverified'
+        progress = min(0.99, partial / self._expected_size) if (download_allowed and self._expected_size > 0) else 0.0
+        return {
+            'supported': True,
+            'platformKey': platform_key,
+            'verifiedPlatform': verified_platform,
+            'downloadAllowed': download_allowed,
+            'phase': phase,
+            'downloadedBytes': partial if download_allowed else 0,
+            'totalBytes': self._expected_size,
+            'progress': progress,
+        }
+
+    def start_download(self):
+        if self._is_verified_on_disk():
+            return 200, self.status()
+        _, _, download_allowed = precision_platform_info()
+        if not download_allowed:
+            return 403, {'ok': False, 'error': 'unverified-platform'}
+        with self._lock:
+            if self._phase in ('downloading', 'verifying'):
+                return 200, self.status()
+        running = self._thread
+        if running is not None and running.is_alive() and running is not threading.current_thread():
+            running.join(3.0)
+            if running.is_alive():
+                return 409, {'ok': False, 'error': 'busy'}
+        with self._lock:
+            if self._phase in ('downloading', 'verifying'):
+                return 200, self.status()
+            self._cancel.clear()
+            self._error = None
+            self._downloaded_bytes = self._partial_size()
+            self._phase = 'downloading'
+        try:
+            self._directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            with self._lock:
+                self._phase = 'error'
+                self._error = str(error)
+            return 500, {'ok': False, 'error': 'storage-error'}
+        self._thread = threading.Thread(target=self._run_download, name='precision-model-download', daemon=True)
+        self._thread.start()
+        return 200, self.status()
+
+    def cancel_download(self):
+        self._cancel.set()
+        running = self._thread
+        if running is not None and running.is_alive() and running is not threading.current_thread():
+            running.join(3.0)
+        with self._lock:
+            if self._phase in ('downloading', 'error'):
+                self._phase = None
+                self._error = None
+        return self.status()
+
+    def delete_model(self):
+        self._cancel.set()
+        running = self._thread
+        if running is not None and running.is_alive() and running is not threading.current_thread():
+            running.join(3.0)
+        with self._lock:
+            self._phase = None
+            self._downloaded_bytes = 0
+            self._error = None
+        for path in (self._weights_path, self._partial_path, self._verified_path, self._license_path):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return self.status()
+
+    def send_weights(self, send_headers, wfile, include_body=True):
+        if not self._is_verified_on_disk():
+            return False
+        try:
+            size = self._weights_path.stat().st_size
+            send_headers(size)
+            if not include_body:
+                return True
+            with self._weights_path.open('rb') as handle:
+                while True:
+                    chunk = handle.read(DOWNLOAD_CHUNK)
+                    if not chunk:
+                        break
+                    wfile.write(chunk)
+            return True
+        except (BrokenPipeError, ConnectionResetError):
+            return True
+        except OSError:
+            return False
+
+    def _download_attempt(self, resume_from):
+        headers = {'User-Agent': f'UkuFurigana/{APP_VERSION}'}
+        if resume_from > 0:
+            headers['Range'] = f'bytes={resume_from}-'
+        request = urllib.request.Request(self._url, headers=headers)
+        with urllib.request.urlopen(request, timeout=CONNECT_TIMEOUT) as response:
+            _set_read_timeout(response, READ_TIMEOUT)
+            status_code = getattr(response, 'status', 200)
+            if resume_from > 0 and status_code == 206:
+                mode = 'ab'
+                written = resume_from
+            else:
+                mode = 'wb'
+                written = 0
+            with self._lock:
+                self._downloaded_bytes = written
+            with self._partial_path.open(mode) as handle:
+                while True:
+                    if self._cancel.is_set():
+                        raise UpdateCancelled()
+                    chunk = response.read(DOWNLOAD_CHUNK)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    written += len(chunk)
+                    with self._lock:
+                        self._downloaded_bytes = written
+
+    def _run_download(self):
+        try:
+            resume_from = self._partial_size()
+            try:
+                self._download_attempt(resume_from)
+            except urllib.error.HTTPError as error:
+                if error.code == 416 and resume_from > 0:
+                    try:
+                        self._partial_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self._download_attempt(0)
+                else:
+                    raise
+            if self._cancel.is_set():
+                raise UpdateCancelled()
+            with self._lock:
+                self._phase = 'verifying'
+            if not self._partial_path.is_file() or self._partial_path.stat().st_size != self._expected_size:
+                raise ValueError('size-mismatch')
+            digest = file_sha256(self._partial_path)
+            if digest != self._expected_sha256:
+                raise ValueError('checksum-mismatch')
+            self._license_path.write_text(PRECISION_MODEL_LICENSE_TEXT, encoding='utf-8')
+            _atomic_write_json(
+                self._verified_path,
+                {
+                    'id': PRECISION_MODEL_ID,
+                    'revision': PRECISION_MODEL_REVISION,
+                    'filename': PRECISION_MODEL_FILENAME,
+                    'sha256': self._expected_sha256,
+                    'size': self._expected_size,
+                },
+            )
+            os.replace(self._partial_path, self._weights_path)
+            with self._lock:
+                self._phase = None
+                self._downloaded_bytes = self._expected_size
+                self._error = None
+            self._logger.info('Precision model verified and ready at %s', self._weights_path)
+        except UpdateCancelled:
+            with self._lock:
+                self._phase = None
+                self._error = None
+        except Exception as error:
+            if isinstance(error, ValueError):
+                try:
+                    self._partial_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._logger.warning('Precision model download failed: %s', error)
+            with self._lock:
+                self._phase = 'error'
+                self._error = str(error)
+
+
+def start_http_server(web_dir, port, ready_event, pixiv_session=None, data_dir=None, precision_manager=None):
     """Start HTTP server and signal when ready."""
     book_storage = DesktopBookStorage(data_dir) if data_dir is not None else None
+    if precision_manager is not None:
+        precision_mgr = precision_manager
+    elif data_dir is not None:
+        precision_mgr = PrecisionModelManager(data_dir)
+    else:
+        precision_mgr = None
 
     class QuietHandler(SimpleHTTPRequestHandler):
         # The Windows registry can map .js/.mjs to text/plain, and module workers (pdf.js) refuse
@@ -547,10 +907,24 @@ def start_http_server(web_dir, port, ready_event, pixiv_session=None, data_dir=N
                 self._send_json(404, {'ok': False, 'error': 'not-found'})
             return True
 
+        def _send_precision_weights_headers(self, size):
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(size))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+
         def do_HEAD(self):
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path.startswith('/api/book-source/'):
                 self._handle_book_source_get(include_body=False)
+                return
+            if parsed.path == '/api/ocr-precision-model/weights.onnx':
+                if precision_mgr is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                if not precision_mgr.send_weights(self._send_precision_weights_headers, self.wfile, include_body=False):
+                    self._send_json(404, {'ok': False, 'error': 'not-found'})
                 return
             super().do_HEAD()
 
@@ -559,6 +933,25 @@ def start_http_server(web_dir, port, ready_event, pixiv_session=None, data_dir=N
             if parsed.path == '/api/native-ocr/status':
                 available = is_apple_vision_available()
                 self._send_json(200, {'available': available, 'engine': 'apple-vision' if available else None})
+                return
+            if parsed.path == '/api/ocr-preferences':
+                if book_storage is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                self._send_json(200, book_storage.load_ocr_precision())
+                return
+            if parsed.path == '/api/ocr-precision-model/status':
+                if precision_mgr is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                self._send_json(200, precision_mgr.status())
+                return
+            if parsed.path == '/api/ocr-precision-model/weights.onnx':
+                if precision_mgr is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                if not precision_mgr.send_weights(self._send_precision_weights_headers, self.wfile, include_body=True):
+                    self._send_json(404, {'ok': False, 'error': 'not-found'})
                 return
             if parsed.path == '/api/pixiv-ajax' and pixiv_session is not None:
                 status, result = pixiv_session.novel(urllib.parse.parse_qs(parsed.query).get('id', [''])[0])
@@ -688,6 +1081,36 @@ def start_http_server(web_dir, port, ready_event, pixiv_session=None, data_dir=N
                 self._send_json(200, {'ok': True, 'saved': saved})
                 return
 
+            if parsed.path == '/api/ocr-preferences':
+                if book_storage is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                raw_length = self.headers.get('Content-Length')
+                if raw_length is None:
+                    self._send_json(400, {'ok': False, 'error': 'invalid-content-length'})
+                    return
+                try:
+                    content_length = int(raw_length)
+                except ValueError:
+                    self._send_json(400, {'ok': False, 'error': 'invalid-content-length'})
+                    return
+                if content_length <= 0 or content_length > MAX_PREFERENCES_BODY_BYTES:
+                    status = 413 if content_length > MAX_PREFERENCES_BODY_BYTES else 400
+                    self._send_json(status, {'ok': False, 'error': 'invalid-content-length'})
+                    return
+                raw_body = self.rfile.read(content_length)
+                try:
+                    payload = json.loads(raw_body.decode('utf-8'))
+                except (UnicodeDecodeError, ValueError):
+                    self._send_json(400, {'ok': False, 'error': 'invalid-json'})
+                    return
+                if not isinstance(payload, dict) or not isinstance(payload.get('preciseGlyphAlignment'), bool):
+                    self._send_json(400, {'ok': False, 'error': 'invalid-payload'})
+                    return
+                saved = book_storage.save_ocr_precision(payload['preciseGlyphAlignment'])
+                self._send_json(200, saved)
+                return
+
             self._send_json(404, {'ok': False, 'error': 'not-found'})
 
         def do_DELETE(self):
@@ -718,11 +1141,30 @@ def start_http_server(web_dir, port, ready_event, pixiv_session=None, data_dir=N
                 book_storage.delete_ocr_cache(book_id)
                 self._send_json(200, {'ok': True})
                 return
+            if parsed.path == '/api/ocr-precision-model':
+                if precision_mgr is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                self._send_json(200, precision_mgr.delete_model())
+                return
             self._send_json(404, {'ok': False, 'error': 'not-found'})
 
         def do_POST(self):
             from urllib.parse import urlsplit
             parsed = urlsplit(self.path)
+            if parsed.path == '/api/ocr-precision-model/download':
+                if precision_mgr is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                status_code, payload = precision_mgr.start_download()
+                self._send_json(status_code, payload)
+                return
+            if parsed.path == '/api/ocr-precision-model/cancel':
+                if precision_mgr is None:
+                    self._send_json(503, {'ok': False, 'error': 'storage-unconfigured'})
+                    return
+                self._send_json(200, precision_mgr.cancel_download())
+                return
             if parsed.path != '/api/native-ocr':
                 self._send_json(404, {'ok': False, 'error': 'not-found'})
                 return

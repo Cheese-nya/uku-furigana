@@ -6,16 +6,19 @@ import {
   detectionToRawBox,
   extractLineCropRgba,
   isRecognizableRole,
+  NDLOCR_RECOGNITION_VERSION,
   parseDeimOutput,
   prepareDeimInput,
   prepareParseqInput,
+  recognitionRegions,
   routeParseqTier,
   type DeimDetection,
   type LineCropRgba,
 } from '../utils/ndlocrCodec';
 import { OcrModelStore, type OcrConfigData, type OcrModelKey } from '../utils/ocrModelStore';
-import type { OcrFigureBox, OcrPageResult, OcrRawBox } from '../utils/ocrTypes';
+import type { OcrFigureBox, OcrPageResult, OcrPrintedRubyBox, OcrRawBox } from '../utils/ocrTypes';
 import { OCR_GLYPH_LAYOUT_VERSION, measureGlyphLayout } from '../utils/ocrGlyphLayout';
+import { measureOcrInk } from '../utils/ocrInkMask';
 
 type OrtModule = typeof OrtTypes;
 type ParseqTier = Exclude<OcrModelKey, 'deim'>;
@@ -40,6 +43,8 @@ interface BatchPageState {
   pageWidth: number;
   pageHeight: number;
   figures: OcrFigureBox[];
+  printedRubies: OcrPrintedRubyBox[];
+  inkMask?: OcrPageResult['inkMask'];
   resultsByIndex: Array<OcrRawBox | null>;
 }
 
@@ -319,6 +324,31 @@ function extractFigureBoxes(detections: readonly DeimDetection[]): OcrFigureBox[
   return figures;
 }
 
+function extractPrintedRubyBoxes(
+  detections: readonly DeimDetection[],
+  pageVertical: boolean,
+): OcrPrintedRubyBox[] {
+  const rubies: OcrPrintedRubyBox[] = [];
+  for (const det of detections) {
+    if (det.role !== 'ruby') continue;
+    const [x1, y1, x2, y2] = det.box;
+    const width = Math.max(0, x2 - x1);
+    const height = Math.max(0, y2 - y1);
+    if (width <= 0 || height <= 0) continue;
+    rubies.push({
+      x: x1,
+      y: y1,
+      width,
+      height,
+      confidence: det.confidence,
+      vertical: height > width * 1.15 || (pageVertical && height >= width),
+      kind: 'ruby',
+      source: 'deim',
+    });
+  }
+  return rubies;
+}
+
 async function runDeimOnPage(
   rgba: Uint8ClampedArray,
   width: number,
@@ -500,7 +530,14 @@ async function runStageBatchedPages(
 
       const figures = extractFigureBoxes(detections);
       const pageVertical = detectDeimPageVertical(detections);
-      const textDetections = detections.filter(det => {
+      const printedRubies = extractPrintedRubyBoxes(detections, pageVertical);
+      const inkMask = measureOcrInk({
+        data: rgba as Uint8ClampedArray<ArrayBuffer>,
+        width,
+        height,
+        colorSpace: 'srgb',
+      });
+      const textDetections = recognitionRegions(detections).filter(det => {
         if (!isRecognizableRole(det.role)) return false;
         if (filterRuby && (det.role === 'ruby' || det.role === 'ad')) return false;
         return true;
@@ -511,6 +548,8 @@ async function runStageBatchedPages(
         pageWidth: width,
         pageHeight: height,
         figures,
+        printedRubies,
+        inkMask,
         resultsByIndex: new Array<OcrRawBox | null>(textDetections.length).fill(null),
       };
 
@@ -648,10 +687,13 @@ async function runStageBatchedPages(
     const perPageElapsedMs = Math.round(totalElapsedMs / pageCount);
     return pageStates.map(state => ({
       pageIndex: state.pageIndex,
+      recognitionVersion: NDLOCR_RECOGNITION_VERSION,
       glyphLayoutVersion: OCR_GLYPH_LAYOUT_VERSION,
+      ...(state.inkMask ? { inkMask: state.inkMask } : {}),
       pageWidth: state.pageWidth,
       pageHeight: state.pageHeight,
       boxes: state.resultsByIndex.filter((b): b is OcrRawBox => b !== null && b.text.trim().length > 0),
+      ...(state.printedRubies.length > 0 ? { printedRubies: state.printedRubies } : {}),
       figures: state.figures,
       engineUsed: 'ndlocr-lite',
       elapsedMs: perPageElapsedMs,
@@ -684,10 +726,13 @@ async function handleRecognize(request: Extract<OcrWorkerRequest, { type: 'RECOG
     type: 'RESULT',
     taskId: request.taskId,
     result: {
+      recognitionVersion: pageResult.recognitionVersion,
       glyphLayoutVersion: pageResult.glyphLayoutVersion,
+      ...(pageResult.inkMask ? { inkMask: pageResult.inkMask } : {}),
       pageWidth: pageResult.pageWidth,
       pageHeight: pageResult.pageHeight,
       boxes: pageResult.boxes,
+      ...(pageResult.printedRubies?.length ? { printedRubies: pageResult.printedRubies } : {}),
       figures: pageResult.figures,
       engineUsed: pageResult.engineUsed,
       elapsedMs: pageResult.elapsedMs,

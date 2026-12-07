@@ -402,5 +402,188 @@ class DesktopOcrCacheStorageTest(unittest.TestCase):
                 patcher.stop()
 
 
+class DesktopOcrPrecisionTest(unittest.TestCase):
+    def _make_range_server(self, payload_bytes):
+        from http.server import BaseHTTPRequestHandler
+        requests_seen = []
+
+        class RangeHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                requests_seen.append(self.headers.get('Range'))
+                range_hdr = self.headers.get('Range')
+                if range_hdr and range_hdr.startswith('bytes='):
+                    spec = range_hdr[len('bytes='):].split('-')[0]
+                    start = int(spec) if spec else 0
+                    if start >= len(payload_bytes) or start < 0:
+                        self.send_response(416)
+                        self.send_header('Content-Range', f'bytes */{len(payload_bytes)}')
+                        self.end_headers()
+                        return
+                    chunk = payload_bytes[start:]
+                    self.send_response(206)
+                    self.send_header('Content-Range', f'bytes {start}-{len(payload_bytes) - 1}/{len(payload_bytes)}')
+                    self.send_header('Content-Length', str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(payload_bytes)))
+                self.end_headers()
+                self.wfile.write(payload_bytes)
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), RangeHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, t, requests_seen
+
+    def test_ocr_preferences_round_trip_and_validation(self):
+        with tempfile.TemporaryDirectory() as web_dir, tempfile.TemporaryDirectory() as data_dir:
+            server, thread, patcher = _start_test_server(web_dir, data_dir)
+            try:
+                base = f'http://127.0.0.1:{server.server_port}'
+                status, _, body = _http_request(f'{base}/api/ocr-preferences', method='GET')
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body.decode('utf-8')), {'preciseGlyphAlignment': False})
+
+                payload = json.dumps({'preciseGlyphAlignment': True}).encode('utf-8')
+                status, _, body = _http_request(
+                    f'{base}/api/ocr-preferences',
+                    method='PUT',
+                    data=payload,
+                    headers={'Content-Type': 'application/json', 'Content-Length': str(len(payload))},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body.decode('utf-8')), {'preciseGlyphAlignment': True})
+
+                bad = json.dumps({'preciseGlyphAlignment': 'yes'}).encode('utf-8')
+                status, _, _ = _http_request(
+                    f'{base}/api/ocr-preferences',
+                    method='PUT',
+                    data=bad,
+                    headers={'Content-Type': 'application/json', 'Content-Length': str(len(bad))},
+                )
+                self.assertEqual(status, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+                patcher.stop()
+
+            # Persisted across server restarts
+            self.assertEqual(launcher.DesktopBookStorage(data_dir).load_ocr_precision(), {'preciseGlyphAlignment': True})
+
+    def test_precision_model_platform_gate_download_resume_checksum_and_delete(self):
+        import hashlib
+        import time
+
+        fake_onnx = b'ONNX_PRECISION_TEST_PAYLOAD_' * 2048
+        fake_sha = hashlib.sha256(fake_onnx).hexdigest()
+        fake_srv, fake_thread, seen_ranges = self._make_range_server(fake_onnx)
+
+        try:
+            url = f'http://127.0.0.1:{fake_srv.server_port}/TextDetector.quant.onnx'
+            with tempfile.TemporaryDirectory() as web_dir, tempfile.TemporaryDirectory() as data_dir:
+                mgr = launcher.PrecisionModelManager(
+                    data_dir,
+                    url=url,
+                    expected_sha256=fake_sha,
+                    expected_size=len(fake_onnx),
+                )
+                with patch.object(launcher, 'precision_platform_info', return_value=('win32-x86_64', False, False)):
+                    code, payload = mgr.start_download()
+                    self.assertEqual(code, 403)
+                    self.assertEqual(payload['error'], 'unverified-platform')
+                    self.assertEqual(mgr.status()['phase'], 'unverified')
+
+                # Verified platform flow via HTTP endpoints with Range resume from pre-seeded first half
+                part_path = mgr._partial_path
+                part_path.parent.mkdir(parents=True, exist_ok=True)
+                split = len(fake_onnx) // 2
+                part_path.write_bytes(fake_onnx[:split])
+
+                servers = []
+                def factory(address, handler):
+                    srv = ThreadingHTTPServer(address, handler)
+                    servers.append(srv)
+                    return srv
+                ready = threading.Event()
+                with (
+                    patch.object(launcher, 'ThreadingHTTPServer', side_effect=factory),
+                    patch.object(launcher, 'precision_platform_info', return_value=('linux-x86_64', True, True)),
+                ):
+                    srv_thread = threading.Thread(
+                        target=launcher.start_http_server,
+                        args=(web_dir, 0, ready, None),
+                        kwargs={'data_dir': data_dir, 'precision_manager': mgr},
+                        daemon=True,
+                    )
+                    srv_thread.start()
+                    self.assertTrue(ready.wait(timeout=3))
+                    app_srv = servers[0]
+                    try:
+                        base = f'http://127.0.0.1:{app_srv.server_port}'
+                        status, _, _ = _http_request(f'{base}/api/ocr-precision-model/weights.onnx', method='GET')
+                        self.assertEqual(status, 404)
+
+                        status, _, body = _http_request(f'{base}/api/ocr-precision-model/download', method='POST')
+                        self.assertEqual(status, 200)
+
+                        deadline = time.time() + 5.0
+                        cur = None
+                        while time.time() < deadline:
+                            _, _, sbody = _http_request(f'{base}/api/ocr-precision-model/status', method='GET')
+                            cur = json.loads(sbody.decode('utf-8'))
+                            if cur['phase'] in ('ready', 'error'):
+                                break
+                            time.sleep(0.05)
+                        self.assertEqual(cur['phase'], 'ready', cur)
+                        self.assertEqual(cur['downloadedBytes'], len(fake_onnx))
+                        self.assertTrue(any(r == f'bytes={split}-' for r in seen_ranges), seen_ranges)
+                        self.assertTrue((mgr._license_path).is_file())
+
+                        status, headers, wbody = _http_request(f'{base}/api/ocr-precision-model/weights.onnx', method='GET')
+                        self.assertEqual(status, 200)
+                        self.assertEqual(headers.get('Content-Type'), 'application/octet-stream')
+                        self.assertEqual(wbody, fake_onnx)
+
+                        status, _, dbody = _http_request(f'{base}/api/ocr-precision-model', method='DELETE')
+                        self.assertEqual(status, 200)
+                        self.assertEqual(json.loads(dbody.decode('utf-8'))['phase'], 'idle')
+                        self.assertFalse(mgr._weights_path.exists())
+                        self.assertFalse(mgr._license_path.exists())
+                    finally:
+                        app_srv.shutdown()
+                        app_srv.server_close()
+                        srv_thread.join(timeout=3)
+
+                # Checksum mismatch discards .part and sets phase='error'
+                bad_mgr = launcher.PrecisionModelManager(
+                    data_dir,
+                    url=url,
+                    expected_sha256='0' * 64,
+                    expected_size=len(fake_onnx),
+                )
+                with patch.object(launcher, 'precision_platform_info', return_value=('linux-x86_64', True, True)):
+                    code, _ = bad_mgr.start_download()
+                    self.assertEqual(code, 200)
+                    deadline = time.time() + 5.0
+                    cur = None
+                    while time.time() < deadline:
+                        cur = bad_mgr.status()
+                        if cur['phase'] in ('ready', 'error'):
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(cur['phase'], 'error')
+                    self.assertEqual(cur.get('error'), 'checksum-mismatch')
+                    self.assertFalse(bad_mgr._partial_path.exists())
+        finally:
+            fake_srv.shutdown()
+            fake_srv.server_close()
+            fake_thread.join(timeout=3)
+
+
 if __name__ == '__main__':
     unittest.main()

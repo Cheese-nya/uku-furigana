@@ -266,4 +266,61 @@ test('PDF OCR keeps image text while removing parts already covered by selectabl
   assert.equal(verticalImageText.text, '宮城');
   assert.equal(verticalImageText.y, 40);
   assert.equal(verticalImageText.height, 20);
+
+  // Also verify lineGeometry, precisionGeometry slicing and sourceInline measurement
+  const geomBox = {
+    x: 10,
+    y: 50,
+    width: 40,
+    height: 8,
+    vertical: false,
+    text: '山川宮城',
+    confidence: 0.96,
+    role: 'main',
+    glyphEdges: [0, 0.25, 0.5, 0.75, 1],
+    lineGeometry: {
+      angle: 0.02,
+      cells: [
+        { start: 0, end: 0.25, near: 0.1, far: 0.9, reliable: true },
+        { start: 0.25, end: 0.5, near: 0.1, far: 0.9, reliable: true },
+        { start: 0.5, end: 0.75, near: 0.12, far: 0.88, reliable: true },
+        { start: 0.75, end: 1, near: 0.12, far: 0.88, reliable: true },
+      ],
+    },
+    precisionGeometry: {
+      angle: 0.02,
+      cells: [
+        { start: 0, end: 0.25, near: 0.1, far: 0.9, centre: 0.125, reliable: true },
+        { start: 0.25, end: 0.5, near: 0.1, far: 0.9, centre: 0.375, reliable: true },
+        { start: 0.5, end: 0.75, near: 0.15, far: 0.85, centre: 0.625, reliable: true },
+        { start: 0.75, end: 1, near: 0.15, far: 0.85, centre: 0.875, reliable: true },
+      ],
+    },
+  };
+  const [sliced] = keepOcrOutsidePdfText(geomBox, page, [{ vertical: false, spans: [{ ...selectable, widthPct: 20 }] }]);
+  assert.equal(sliced.text, '宮城');
+  assert.equal(sliced.lineGeometry.cells.length, 2);
+  assert.equal(sliced.lineGeometry.cells[0].start, 0);
+  assert.equal(sliced.lineGeometry.cells[1].end, 1);
+  assert.equal(sliced.precisionGeometry.cells.length, 2);
+  assert.ok(Math.abs(sliced.precisionGeometry.cells[0].centre - 0.25) < 1e-6);
+
+  const hGroup = groupPdfTextContent([{
+    str: '物の', width: 40, height: 10, transform: [10, 0, 0, 10, 10, 70],
+  }], undefined, 100, 100).groups[0];
+  const hLine = {
+    tokens: [
+      { surface: '物', ruby: 'もの', hasKanji: true },
+      { surface: 'の', hasKanji: false },
+    ],
+  };
+  const scaledOverlay = computePdfRubyOverlays(
+    {
+      ...hGroup,
+      spans: [{ ...hGroup.spans[0], sourceInline: { start: 10, size: 80 } }],
+    },
+    hLine,
+  );
+  assert.ok(scaledOverlay.length > 0 && scaledOverlay[0].ruby === 'もの');
+  assert.ok(scaledOverlay[0].widthPct > 30, 'widthPct reflects sourceInline scaled size');
 });
