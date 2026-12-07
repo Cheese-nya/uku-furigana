@@ -7,6 +7,7 @@ import { BottomCard } from './LookupCard';
 import { IconSearch, IconTrash } from './glass/icons';
 import { chapterIndexForLine, lineForSourcePage, type BookChapter, type BookmarkItem } from '../utils/libraryDatabase';
 import type { Translations } from '../utils/i18n';
+import type { OcrPageResult } from '../utils/ocrTypes';
 
 export type TocCardTab = 'toc' | 'bookmarks' | 'search';
 
@@ -26,7 +27,11 @@ export interface TocCardProps {
   onDeleteBookmark?: (id: string) => void;
   pageStarts?: number[];
   pageLabels?: string[];
+  totalSourcePages?: number;
+  onJumpPage?: (pageNumber: number) => void;
   lineTexts?: string[];
+  ocrSearchPages?: Record<string, OcrPageResult>;
+  onJumpOcrPage?: (pageKey: string) => void;
   initialTab?: TocCardTab;
   onActiveSearchChange?: (query: string) => void;
   t: Translations;
@@ -40,8 +45,8 @@ const MAX_SEARCH_HITS = 100;
 /** Table of contents + Bookmarks + Search + PDF page jump (desktop popover / mobile sheet). */
 export function TocCard({
   open, onClose, anchor, phone, chapters, current, percent, onSelect,
-  bookmarks = [], onJumpLine, onDeleteBookmark, pageStarts, pageLabels, lineTexts = [],
-  initialTab = 'toc', onActiveSearchChange, t,
+  bookmarks = [], onJumpLine, onDeleteBookmark, pageStarts, pageLabels, totalSourcePages, onJumpPage, lineTexts = [],
+  ocrSearchPages, onJumpOcrPage, initialTab = 'toc', onActiveSearchChange, t,
 }: TocCardProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -108,13 +113,48 @@ export function TocCard({
     return hits;
   }, [searchQuery, lineTexts, hasToc, chapters]);
 
+  const ocrHits = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || !ocrSearchPages || searchHits.length >= MAX_SEARCH_HITS) return [];
+    const hits: Array<{ pageKey: string; text: string }> = [];
+    for (const [pageKey, result] of Object.entries(ocrSearchPages)) {
+      const text = result.boxes.find(box => typeof box?.text === 'string' && box.text.toLowerCase().includes(q))?.text;
+      if (!text) continue;
+      hits.push({ pageKey, text });
+      if (hits.length + searchHits.length >= MAX_SEARCH_HITS) break;
+    }
+    return hits;
+  }, [searchQuery, ocrSearchPages, searchHits.length]);
+  const searchCount = searchHits.length + ocrHits.length;
+
   const updateSearch = (value: string) => {
     setSearchQuery(value);
     onActiveSearchChange?.(value.trim());
   };
 
+  const pageCount = totalSourcePages && totalSourcePages > 0 ? totalSourcePages : (pageStarts?.length ?? 0);
+
   const handlePageJump = (event: React.FormEvent) => {
     event.preventDefault();
+    const trimmed = pageInput.trim();
+    if (!trimmed) return;
+    if (onJumpPage && pageCount > 0) {
+      let targetPage = -1;
+      if (pageLabels?.length) {
+        const lower = trimmed.toLowerCase();
+        const labelIdx = pageLabels.findIndex(label => label.trim().toLowerCase() === lower);
+        if (labelIdx >= 0) targetPage = labelIdx + 1;
+      }
+      if (targetPage < 0 && /^\d+$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (num >= 1 && num <= pageCount) targetPage = num;
+      }
+      if (targetPage >= 1) {
+        setPageInput('');
+        onJumpPage(targetPage);
+        return;
+      }
+    }
     if (!onJumpLine) return;
     const line = lineForSourcePage(pageStarts, pageLabels, pageInput);
     if (line === null) return;
@@ -144,7 +184,7 @@ export function TocCard({
             <span className="tabular-nums">{fill(t.readerChapterOf, { current: current + 1, total: chapters.length })}</span>
           </div>
         )}
-        {tab === 'toc' && pageStarts && pageStarts.length > 0 && onJumpLine && (
+        {(tab === 'toc' || (!hasToc && tab === 'bookmarks')) && pageCount > 0 && (onJumpPage || (pageStarts && pageStarts.length > 0 && onJumpLine)) && (
           <form onSubmit={handlePageJump} className="flex items-center gap-1.5">
             <input
               type="text"
@@ -155,7 +195,7 @@ export function TocCard({
               className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--sep)] bg-[var(--fill-2)] px-2.5 text-xs text-[var(--label)] placeholder:text-[var(--label-3)] focus:outline-none focus:ring-1 focus:ring-[var(--label-2)]"
             />
             <span className="shrink-0 text-[11px] tabular-nums text-[var(--label-3)]">
-              {fill(t.readerPageOfTotal, { total: pageStarts.length })}
+              {fill(t.readerPageOfTotal, { total: pageCount })}
             </span>
             <button type="submit" disabled={!pageInput.trim()} className="btn h-8 px-2.5 text-xs">
               {t.readerPageJump}
@@ -175,7 +215,7 @@ export function TocCard({
             />
             {searchQuery.trim() && (
               <span className="shrink-0 text-[11px] tabular-nums text-[var(--label-3)]">
-                {fill(t.readerSearchCount, { count: searchHits.length })}
+                {fill(t.readerSearchCount, { count: searchCount })}
               </span>
             )}
           </div>
@@ -243,25 +283,34 @@ export function TocCard({
         {tab === 'search' && (
           !searchQuery.trim() ? (
             <p className="px-4 py-8 text-center text-xs leading-relaxed text-[var(--label-3)]">{t.readerSearchEmpty}</p>
-          ) : searchHits.length === 0 ? (
+          ) : searchCount === 0 ? (
             <p className="px-4 py-8 text-center text-xs leading-relaxed text-[var(--label-3)]">{t.readerSearchNoResult}</p>
           ) : (
-            searchHits.map((hit, idx) => (
-              <button
-                key={`${hit.lineIndex}-${hit.start}-${idx}`}
-                type="button"
-                onClick={() => onJumpLine?.(hit.lineIndex, { start: hit.start, end: hit.end })}
-                className="flex min-h-11 w-full flex-col justify-center rounded-xl px-3 py-1.5 text-left transition-colors hover:bg-[var(--item-hover)]"
-              >
-                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--label-3)]">
-                  <span className="truncate">{hit.chapterTitle || t.readerTabToc}</span>
-                  <span className="shrink-0 tabular-nums">L{hit.lineIndex + 1}</span>
-                </div>
-                <span className="mt-0.5 truncate font-[family-name:var(--font-mincho)] text-[14px] text-[var(--label)]">
-                  {hit.snippet}
-                </span>
-              </button>
-            ))
+            <>
+              {searchHits.map((hit, idx) => (
+                <button
+                  key={`${hit.lineIndex}-${hit.start}-${idx}`}
+                  type="button"
+                  onClick={() => onJumpLine?.(hit.lineIndex, { start: hit.start, end: hit.end })}
+                  className="flex min-h-11 w-full flex-col justify-center rounded-xl px-3 py-1.5 text-left transition-colors hover:bg-[var(--item-hover)]"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--label-3)]">
+                    <span className="truncate">{hit.chapterTitle || t.readerTabToc}</span>
+                    <span className="shrink-0 tabular-nums">L{hit.lineIndex + 1}</span>
+                  </div>
+                  <span className="mt-0.5 truncate font-[family-name:var(--font-mincho)] text-[14px] text-[var(--label)]">
+                    {hit.snippet}
+                  </span>
+                </button>
+              ))}
+              {ocrHits.map(hit => (
+                <button key={hit.pageKey} type="button" onClick={() => onJumpOcrPage?.(hit.pageKey)}
+                  className="flex min-h-11 w-full flex-col justify-center rounded-xl px-3 py-1.5 text-left hover:bg-[var(--item-hover)]">
+                  <span className="text-[11px] text-[var(--label-3)]">{t.readerOcrSearchResult}</span>
+                  <span className="mt-0.5 max-w-full truncate text-sm text-[var(--label)]">{hit.text}</span>
+                </button>
+              ))}
+            </>
           )
         )}
       </div>

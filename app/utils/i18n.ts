@@ -622,6 +622,25 @@ export interface Translations {
   importPreviewErrorCancelled: string;
   importPreviewErrorUnknown: string;
   readerSourcePage: string;
+  readerLoadingOriginal: string;
+  readerOriginalView: string;
+  readerReflowView: string;
+  readerLegacyFallbackNotice: string;
+  readerPdfZoomFitWidth: string;
+  readerPdfZoomFitPage: string;
+  readerPdfZoomIn: string;
+  readerPdfZoomOut: string;
+  readerPdfLoadError: string;
+  readerPdfPasswordPrompt: string;
+  readerEpubLoadError: string;
+  readerEpubPrevSpine: string;
+  readerEpubNextSpine: string;
+  readerEpubSpineOf: string;
+  readerOcrPageAction: string;
+  readerOcrCancel: string;
+  readerOcrRunning: string;
+  readerOcrEmpty: string;
+  readerOcrSearchResult: string;
   lookupDialog: string;
   lookupQuery: string;
   lookupNotFound: string;
@@ -1392,7 +1411,7 @@ export const translations: Record<Locale, Translations> = {
     importPreviewWarningAutoChapters: '没有可用目录，已按标题自动切章',
     importPreviewWarningRunningHeads: '已清理 {count} 处重复页眉/页脚',
     importPreviewWarningFootnotesInline: '脚注保留在正文原位',
-    importPreviewWarningFixedLayout: '固定版式 EPUB：按图片页顺序导入，不提供整页阅读',
+    importPreviewWarningFixedLayout: '固定版式 EPUB：保留原书版式阅读，也可切换重排文本',
     importPreviewWarningMissingCover: '没有找到封面',
     importPreviewWarningImagesSkipped: '有 {count} 张图片无法解码，已跳过',
     importPreviewWarningLowText: '正文文字较少，请确认不是扫描版',
@@ -1413,6 +1432,25 @@ export const translations: Record<Locale, Translations> = {
     importPreviewErrorCancelled: '导入已取消',
     importPreviewErrorUnknown: '导入失败',
     readerSourcePage: '原书 p.{page}',
+    readerLoadingOriginal: '正在加载原书排版…',
+    readerOriginalView: '原版视图',
+    readerReflowView: '重排视图',
+    readerLegacyFallbackNotice: '未找到本机原文件缓存，已自动切换为重排文本模式。重新导入原文件即可恢复原版排版阅读。',
+    readerPdfZoomFitWidth: '适合宽度',
+    readerPdfZoomFitPage: '整页适应',
+    readerPdfZoomIn: '放大',
+    readerPdfZoomOut: '缩小',
+    readerPdfLoadError: '无法渲染原始 PDF，已切换到文本重排视图',
+    readerPdfPasswordPrompt: '请输入 PDF 打开密码以查看原书排版',
+    readerEpubLoadError: '无法渲染原始 EPUB，已切换到文本重排视图',
+    readerEpubPrevSpine: '上一节',
+    readerEpubNextSpine: '下一节',
+    readerEpubSpineOf: '第 {current}/{total} 节',
+    readerOcrPageAction: '识别本页',
+    readerOcrCancel: '取消识别',
+    readerOcrRunning: '正在本地识别…',
+    readerOcrEmpty: '本页未识别到文字',
+    readerOcrSearchResult: '本地识别',
     lookupDialog: '查词',
     lookupQuery: '查询',
     lookupNotFound: '词典里没有找到这个词。可以长按选中更长或更短的一段再查。',
@@ -2179,7 +2217,7 @@ export const translations: Record<Locale, Translations> = {
     importPreviewWarningAutoChapters: 'No contents found; chapters were inferred from headings',
     importPreviewWarningRunningHeads: 'Removed {count} repeated running head/footer lines',
     importPreviewWarningFootnotesInline: 'Footnotes stay inline with the text',
-    importPreviewWarningFixedLayout: 'Fixed-layout EPUB: imported in image-page order without a page reader',
+    importPreviewWarningFixedLayout: 'Fixed-layout EPUB: preserves original page layout (reflow view also available)',
     importPreviewWarningMissingCover: 'No cover found',
     importPreviewWarningImagesSkipped: '{count} images could not be decoded and were skipped',
     importPreviewWarningLowText: 'Very little text was found; check that this is not a scanned book',
@@ -2200,6 +2238,25 @@ export const translations: Record<Locale, Translations> = {
     importPreviewErrorCancelled: 'Import cancelled',
     importPreviewErrorUnknown: 'Import failed',
     readerSourcePage: 'Source p.{page}',
+    readerLoadingOriginal: 'Loading original layout…',
+    readerOriginalView: 'Original',
+    readerReflowView: 'Reflow',
+    readerLegacyFallbackNotice: 'Original source file is unavailable on this device; showing reflowed text. Re-import the source file to restore original layout.',
+    readerPdfZoomFitWidth: 'Fit width',
+    readerPdfZoomFitPage: 'Fit page',
+    readerPdfZoomIn: 'Zoom in',
+    readerPdfZoomOut: 'Zoom out',
+    readerPdfLoadError: 'Could not render original PDF; switched to reflowed text',
+    readerPdfPasswordPrompt: 'Enter PDF open password to view original pages',
+    readerEpubLoadError: 'Could not render original EPUB; switched to reflowed text',
+    readerEpubPrevSpine: 'Previous section',
+    readerEpubNextSpine: 'Next section',
+    readerEpubSpineOf: 'Section {current}/{total}',
+    readerOcrPageAction: 'OCR Page',
+    readerOcrCancel: 'Cancel OCR',
+    readerOcrRunning: 'Recognizing text locally…',
+    readerOcrEmpty: 'No text recognized on this page',
+    readerOcrSearchResult: 'Local OCR',
     lookupDialog: 'Look up',
     lookupQuery: 'Looking up',
     lookupNotFound: 'Not found in the dictionaries. Long-press to select a longer or shorter piece and try again.',

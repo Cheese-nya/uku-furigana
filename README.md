@@ -37,6 +37,7 @@
 | **Windows** | `Uku-Furigana-vX.Y.Z-windows.exe` | 免安装的单文件桌面版 |
 | **macOS (Apple Silicon)** | `Uku-Furigana-vX.Y.Z-macos-arm64.dmg` | M1 / M2 / M3 / M4 芯片桌面版 |
 | **macOS (Intel)** | `Uku-Furigana-vX.Y.Z-macos-x86_64.dmg` | Intel x86_64 芯片桌面版 |
+| **Linux** | `uku-furigana-*.pkg.tar.zst` / `Uku-Furigana-vX.Y.Z-linux.tar.gz` | [Arch 系及其他发行版安装说明](docs/LINUX.md) |
 | **Android** | `Uku-Furigana-vX.Y.Z.apk` | 需要 Android 7.0 及以上 |
 | **网页** | `Uku-Furigana-web-vX.Y.Z.zip` | 静态网页包，可部署到自己的服务器 |
 | **iOS** | — | 原生外壳已完成，上架准备中 |

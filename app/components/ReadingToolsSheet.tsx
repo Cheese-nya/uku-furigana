@@ -124,7 +124,7 @@ export function ReadingToolsSheet({
       <Section>{t.toolsEngine}</Section>
       <LiquidSelector
         variant="solid"
-        className="flex w-full [&>[data-opt]]:flex-1"
+        className="flex w-full min-w-0 items-stretch [&>[data-opt]]:flex [&>[data-opt]]:h-auto [&>[data-opt]]:min-h-[30px] [&>[data-opt]]:min-w-0 [&>[data-opt]]:flex-1 [&>[data-opt]]:items-center [&>[data-opt]]:justify-center [&>[data-opt]]:whitespace-normal [&>[data-opt]]:px-2 [&>[data-opt]]:py-1 [&>[data-opt]]:text-center [&>[data-opt]]:text-[13px] [&>[data-opt]]:leading-tight sm:[&>[data-opt]]:px-[13px] sm:[&>[data-opt]]:text-sm"
         ariaLabel={t.toolsEngine}
         value={settings.engine}
         onChange={engine => set({ engine })}
@@ -171,7 +171,7 @@ export function ReadingToolsSheet({
       <Section>{t.toolsTarget}</Section>
       <LiquidSelector
         variant="solid"
-        className="flex w-full [&>[data-opt]]:flex-1"
+        className="flex w-full min-w-0 items-stretch [&>[data-opt]]:flex [&>[data-opt]]:h-auto [&>[data-opt]]:min-h-[30px] [&>[data-opt]]:min-w-0 [&>[data-opt]]:flex-1 [&>[data-opt]]:items-center [&>[data-opt]]:justify-center [&>[data-opt]]:whitespace-normal [&>[data-opt]]:px-2 [&>[data-opt]]:py-1 [&>[data-opt]]:text-center [&>[data-opt]]:text-[13px] [&>[data-opt]]:leading-tight sm:[&>[data-opt]]:px-[13px] sm:[&>[data-opt]]:text-sm"
         ariaLabel={t.toolsTarget}
         value={settings.target}
         onChange={target => set({ target })}
@@ -220,12 +220,12 @@ export function ReadingToolsSheet({
         onChange={event => { const file = event.target.files?.[0]; if (file) onImportDictionary(file); event.target.value = ''; }}
       />
       <div className="mb-1 mt-3 flex justify-center">
-        <button type="button" className="btn" disabled={importProgress !== null} onClick={() => fileRef.current?.click()}>
+        <button type="button" className="btn h-auto min-h-[34px] max-w-full py-1.5 text-center leading-snug" disabled={importProgress !== null} onClick={() => fileRef.current?.click()}>
           <IconImport size={17} />
           {importProgress !== null ? fill(t.toolsImportingDict, { percent: Math.round(importProgress * 100) }) : t.toolsImportDict}
         </button>
       </div>
-      {importError && <p role="alert" className="text-center text-xs text-[var(--danger)]">{importError}</p>}
+      {importError && <p role="alert" className="break-words text-center text-xs text-[var(--danger)]">{importError}</p>}
       {order.length > 1 && <p className="text-center text-xs text-[var(--label-3)]">{t.toolsDictOrderNote}</p>}
 
       <Section>{t.toolsNameDicts}</Section>
@@ -250,13 +250,13 @@ export function ReadingToolsSheet({
         onChange={event => { const file = event.target.files?.[0]; if (file) onImportNameDictionary(file); event.target.value = ''; }}
       />
       <div className="mb-1 mt-3 flex justify-center">
-        <button type="button" className="btn" disabled={nameImportProgress !== null} onClick={() => nameFileRef.current?.click()}>
+        <button type="button" className="btn h-auto min-h-[34px] max-w-full py-1.5 text-center leading-snug" disabled={nameImportProgress !== null} onClick={() => nameFileRef.current?.click()}>
           <IconImport size={17} />
           {nameImportProgress !== null ? fill(t.toolsNameDictImporting, { percent: Math.round(nameImportProgress * 100) }) : t.toolsNameDictImport}
         </button>
       </div>
-      {nameImportError && <p role="alert" className="text-center text-xs text-[var(--danger)]">{nameImportError}</p>}
-      {nameImportMessage && <p role="status" className="text-center text-xs text-[var(--ok)]">{nameImportMessage}</p>}
+      {nameImportError && <p role="alert" className="break-words text-center text-xs text-[var(--danger)]">{nameImportError}</p>}
+      {nameImportMessage && <p role="status" className="break-words text-center text-xs text-[var(--ok)]">{nameImportMessage}</p>}
 
       <Section>{t.toolsOcrSection}</Section>
       <div className="rounded-[14px] bg-[var(--fill-2)] px-3 py-2.5">
@@ -264,8 +264,11 @@ export function ReadingToolsSheet({
           <div className="mb-2.5 border-b border-[var(--sep)] pb-2.5">
             <div className="mb-1.5 text-xs font-medium text-[var(--label-2)]">{t.toolsOcrEngine}</div>
             <LiquidSelector
+              axis="y"
               variant="solid"
               ariaLabel={t.toolsOcrEngine}
+              className="flex w-full !rounded-[14px] [&>[data-opt]]:h-auto [&>[data-opt]]:min-h-[34px] [&>[data-opt]]:w-full [&>[data-opt]]:whitespace-normal [&>[data-opt]]:!rounded-[11px] [&>[data-opt]]:px-3 [&>[data-opt]]:py-1.5 [&>[data-opt]]:text-left [&>[data-opt]]:text-[13px] [&>[data-opt]]:leading-snug"
+              indicatorClassName="!rounded-[11px]"
               value={ocrSettings.engine}
               onChange={value => updateOcr({ engine: value as OcrEnginePreference })}
               options={[
@@ -303,7 +306,7 @@ export function ReadingToolsSheet({
         </div>
         {ocrCacheStatus && !ocrCacheStatus.bundled && (
           <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--sep)] pt-2 text-xs text-[var(--label-2)]">
-            <span className="min-w-0 flex-1 truncate">
+            <span className="min-w-0 flex-1 break-words leading-snug">
               {ocrCacheStatus.cached && ocrCacheStatus.cachedBytes > 0
                 ? fill(t.toolsOcrCacheStatus, { size: Math.max(1, Math.round(ocrCacheStatus.cachedBytes / (1024 * 1024))) })
                 : t.toolsOcrCacheNotDownloaded}

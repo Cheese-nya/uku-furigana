@@ -3,6 +3,7 @@ import { cleanScriptTitle, importDocx } from './docxImporter';
 import { toImportError, throwIfAborted } from './importErrors';
 import { importTextScript, scriptSourceFormat } from './inlineRuby';
 import type { BookCategory, BookFormat, PdfLayout } from './libraryDatabase';
+import type { OcrPageResult } from './ocrTypes';
 import type { RubyOverride } from './rubyOverrides';
 import type { SrtCue } from './srt';
 
@@ -33,6 +34,10 @@ export interface ParsedBookFile {
   /** Structural count of source pages, for the preview. */
   pageCount?: number;
   defaultWritingMode?: 'horizontal' | 'vertical';
+  /** Original PDF/EPUB binary for layout-preserving reader views. */
+  sourceFile?: File | Blob;
+  /** Per-page OCR results collected during import to seed `ocrCacheStore`. */
+  ocrPages?: Array<{ pageKey: string; pageResult: OcrPageResult }>;
 }
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -116,7 +121,11 @@ export async function detectBookFormat(file: File): Promise<DetectedBookFormat> 
   return null;
 }
 
-function fromImportedBook(book: ImportedBook, format: 'epub' | 'pdf' | 'image'): ParsedBookFile {
+function fromImportedBook(
+  book: ImportedBook & { ocrPages?: Array<{ pageKey: string; pageResult: OcrPageResult }> },
+  format: 'epub' | 'pdf' | 'image',
+  sourceFile?: File | Blob,
+): ParsedBookFile {
   return {
     title: book.title,
     author: book.author,
@@ -141,6 +150,8 @@ function fromImportedBook(book: ImportedBook, format: 'epub' | 'pdf' | 'image'):
     ...(book.defaultWritingMode ? { defaultWritingMode: book.defaultWritingMode } : {}),
     ...(book.pageStarts ? { pageCount: book.pageStarts.length } : {}),
     ...(book.cover ? { cover: new Blob([book.cover.data as BlobPart], { type: book.cover.mime }) } : {}),
+    ...(sourceFile ? { sourceFile } : {}),
+    ...(book.ocrPages?.length ? { ocrPages: book.ocrPages } : {}),
   };
 }
 
@@ -168,7 +179,7 @@ export async function parseBookFile(file: File, options: ImportOptions = {}): Pr
   if (format === 'epub') {
     const { importEpub } = await import('./epubImporter');
     try {
-      return fromImportedBook(await importEpub(await file.arrayBuffer(), file.name, undefined, options), 'epub');
+      return fromImportedBook(await importEpub(await file.arrayBuffer(), file.name, undefined, options), 'epub', file);
     } catch (error) {
       throw toImportError(error);
     }
@@ -176,7 +187,7 @@ export async function parseBookFile(file: File, options: ImportOptions = {}): Pr
   if (format === 'pdf') {
     const { importPdf } = await import('./pdfImporter');
     try {
-      return fromImportedBook(await importPdf(await file.arrayBuffer(), file.name, undefined, options), 'pdf');
+      return fromImportedBook(await importPdf(await file.arrayBuffer(), file.name, undefined, options), 'pdf', file);
     } catch (error) {
       throw toImportError(error);
     }

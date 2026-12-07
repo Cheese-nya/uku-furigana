@@ -15,6 +15,7 @@ import {
 } from '../utils/ndlocrCodec';
 import { OcrModelStore, type OcrConfigData, type OcrModelKey } from '../utils/ocrModelStore';
 import type { OcrFigureBox, OcrPageResult, OcrRawBox } from '../utils/ocrTypes';
+import { OCR_GLYPH_LAYOUT_VERSION, measureGlyphLayout } from '../utils/ocrGlyphLayout';
 
 type OrtModule = typeof OrtTypes;
 type ParseqTier = Exclude<OcrModelKey, 'deim'>;
@@ -540,6 +541,33 @@ async function runStageBatchedPages(
     send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: 0, total: totalLines } });
     let completed = 0;
 
+    const buildBoxWithGlyphLayout = (
+      det: DeimDetection,
+      text: string,
+      confidence: number,
+      crop: LineCropRgba,
+    ): OcrRawBox => {
+      const box = detectionToRawBox(det, text, confidence);
+      if (!box.text.trim()) return box;
+      const [cropX1, cropY1] = crop.box;
+      const localX = Math.max(0, box.x - cropX1);
+      const localY = Math.max(0, box.y - cropY1);
+      const localW = Math.min(box.width, Math.max(0, crop.width - localX));
+      const localH = Math.min(box.height, Math.max(0, crop.height - localY));
+      if (localW <= 0 || localH <= 0) return box;
+      const layout = measureGlyphLayout(
+        {
+          data: crop.rgba as Uint8ClampedArray<ArrayBuffer>,
+          width: crop.width,
+          height: crop.height,
+          colorSpace: 'srgb',
+        },
+        { pageWidth: crop.width, pageHeight: crop.height },
+        { ...box, x: localX, y: localY, width: localW, height: localH },
+      );
+      return layout ? { ...box, ...layout } : box;
+    };
+
     // Stage 2: PARSeq30 across all queued crops in the batch.
     if (tierQueues.parseq30.length > 0 && !cancelledTasks.has(taskId)) {
       for (const item of tierQueues.parseq30) {
@@ -559,7 +587,7 @@ async function runStageBatchedPages(
         if (rec.rawLength >= 25) {
           tierQueues.parseq50.push(item);
         } else {
-          pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = detectionToRawBox(item.det, rec.text, rec.confidence);
+          pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = buildBoxWithGlyphLayout(item.det, rec.text, rec.confidence, crop);
           item.crop = null;
           completed += 1;
           send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
@@ -588,7 +616,7 @@ async function runStageBatchedPages(
         if (rec.rawLength >= 45) {
           tierQueues.parseq100.push(item);
         } else {
-          pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = detectionToRawBox(item.det, rec.text, rec.confidence);
+          pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = buildBoxWithGlyphLayout(item.det, rec.text, rec.confidence, crop);
           item.crop = null;
           completed += 1;
           send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
@@ -605,7 +633,7 @@ async function runStageBatchedPages(
         const crop = item.crop;
         if (!crop) continue;
         const rec = await runParseq100WithSplit(crop, item.pageVertical, cfg.charset);
-        pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = detectionToRawBox(item.det, rec.text, rec.confidence);
+        pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = buildBoxWithGlyphLayout(item.det, rec.text, rec.confidence, crop);
         item.crop = null;
         completed += 1;
         send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
@@ -620,6 +648,7 @@ async function runStageBatchedPages(
     const perPageElapsedMs = Math.round(totalElapsedMs / pageCount);
     return pageStates.map(state => ({
       pageIndex: state.pageIndex,
+      glyphLayoutVersion: OCR_GLYPH_LAYOUT_VERSION,
       pageWidth: state.pageWidth,
       pageHeight: state.pageHeight,
       boxes: state.resultsByIndex.filter((b): b is OcrRawBox => b !== null && b.text.trim().length > 0),
@@ -655,6 +684,7 @@ async function handleRecognize(request: Extract<OcrWorkerRequest, { type: 'RECOG
     type: 'RESULT',
     taskId: request.taskId,
     result: {
+      glyphLayoutVersion: pageResult.glyphLayoutVersion,
       pageWidth: pageResult.pageWidth,
       pageHeight: pageResult.pageHeight,
       boxes: pageResult.boxes,

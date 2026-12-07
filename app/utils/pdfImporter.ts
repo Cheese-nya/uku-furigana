@@ -118,6 +118,11 @@ export type PdfLoader =
   | PdfDocumentLike
   | ((data: ArrayBuffer) => Promise<PdfDocumentLike> | PdfDocumentLike);
 
+export interface PdfImportedBook extends ImportedBook {
+  /** Per-page OCR results collected during import so the reader cache can be seeded immediately. */
+  ocrPages?: Array<{ pageKey: string; pageResult: OcrPageResult }>;
+}
+
 export interface PdfImportOptions extends ImportOptions, OcrIllustrationHooks {
   /** Test seam: render page 1 as a cover without a DOM canvas. */
   renderCover?: (page: PdfPageLike) => Promise<EncodedImage | null>;
@@ -186,6 +191,7 @@ async function defaultLoadPdf(data: ArrayBuffer, password?: string): Promise<Pdf
     data: new Uint8Array(data),
     cMapUrl: `${base}cmaps/`,
     standardFontDataUrl: `${base}standard_fonts/`,
+    wasmUrl: `${base}wasm/`,
     cMapPacked: true,
     isEvalSupported: false,
   };
@@ -892,8 +898,9 @@ async function ocrScannedPdf(
   pageSizes: Map<number, { width: number; height: number }>,
   options: PdfImportOptions,
   filterRuby: boolean,
-): Promise<ImportedBook> {
+): Promise<PdfImportedBook> {
   const pageResults: OcrPageResult[] = new Array(doc.numPages);
+  const ocrPages: Array<{ pageKey: string; pageResult: OcrPageResult }> = [];
   const bookImages: ImportedBookImage[] = [];
   const embeddedImages: OcrEmbeddedImage[] = [];
   const illustrationHooks: OcrIllustrationHooks = {
@@ -938,6 +945,7 @@ async function ocrScannedPdf(
           const result = await options.recognizePage(pageInput);
           const indexed: OcrPageResult = { ...result, pageIndex };
           pageResults[pageIndex] = indexed;
+          ocrPages.push({ pageKey: `pdf:page:${pageNum}`, pageResult: indexed });
           recognizedPagesCount += 1;
           await extractOcrPageIllustrations(
             pageIndex,
@@ -1072,6 +1080,7 @@ async function ocrScannedPdf(
             if (!res) continue;
             const indexed: OcrPageResult = { ...res, pageIndex: entry.pageIndex };
             pageResults[entry.pageIndex] = indexed;
+            ocrPages.push({ pageKey: `pdf:page:${entry.pageIndex + 1}`, pageResult: indexed });
             recognizedPagesCount += 1;
             await extractOcrPageIllustrations(
               entry.pageIndex,
@@ -1156,6 +1165,7 @@ async function ocrScannedPdf(
     ...(docResult.pageStarts.length ? { pageStarts: docResult.pageStarts } : {}),
     ...(pageLabels ? { pageLabels } : {}),
     ...(cover ? { cover } : {}),
+    ...(ocrPages.length ? { ocrPages } : {}),
   };
 }
 
@@ -1164,7 +1174,7 @@ export async function importPdf(
   fileName: string,
   loader?: PdfLoader,
   options: PdfImportOptions = {},
-): Promise<ImportedBook> {
+): Promise<PdfImportedBook> {
   report(options, { stage: 'reading', current: 0 });
   throwIfAborted(options.signal);
 
@@ -1349,6 +1359,7 @@ export async function importPdf(
   // image pages first so raw scan images are never redundantly decoded/encoded when OCR replaces them.
   const ocrParagraphsByPage = new Map<number, string[]>();
   const ocrSucceededPages = new Set<number>();
+  const hybridOcrPages: Array<{ pageKey: string; pageResult: OcrPageResult }> = [];
   let hybridOcrLowConfidence = false;
   let hybridOcrFailed = 0;
   const potentialSparseCount = canUseOcr
@@ -1386,6 +1397,10 @@ export async function importPdf(
           if (ocrChars >= 10 && ocrParagraphs.length > 0) {
             ocrParagraphsByPage.set(pageIndex, ocrParagraphs);
             ocrSucceededPages.add(pageIndex);
+            hybridOcrPages.push({
+              pageKey: `pdf:page:${pageIndex + 1}`,
+              pageResult: { ...result, pageIndex },
+            });
             replacedByOcr = true;
             if (pageDoc.warnings.some(w => w.code === 'ocr-low-confidence')) hybridOcrLowConfidence = true;
           }
@@ -1783,6 +1798,7 @@ export async function importPdf(
     ...(pageStarts.length ? { pageStarts } : {}),
     ...(pageLabels ? { pageLabels } : {}),
     ...(cover ? { cover } : {}),
+    ...(hybridOcrPages.length ? { ocrPages: hybridOcrPages } : {}),
   };
   } finally {
     try {

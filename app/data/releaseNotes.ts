@@ -12,17 +12,25 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
-    version: '1.9.0',
-    date: '2026-11-28',
+    version: '1.9.0-rc.4',
+    date: '2026-12-07',
     items: {
       'zh-CN': [
-        '完全离线本地日语 OCR：全平台内置完整 NDLOCR-Lite 模型（iOS / macOS 优先系统 Apple Vision），支持竖排与横排自动判别、XY-Cut 栏序重建及原文振假名自动过滤。',
-        '扫描 PDF 与多图成书：扫描版 PDF 与混合版 PDF 自动触发本地识别，支持工作台粘贴截图、拖拽/选择单张或多张图片按自然页序合并成书并保留封面。',
+        '本地 OCR 导入大幅提速：跳过扫描 PDF 无效首遍拆图，桌面端模型常驻缓存、移动端分块分阶段批处理，支持 WebGPU 与多线程 WASM 加速及 Apple Vision 并发。',
+        'OCR 识别与排版重建升级：支持首行缩进分段、同行碎片拼接、見開き双页与二段组阅读顺序、增强双层去振假名，并自动保留扫描书页中的彩页与正文插图。',
+        'Apple Vision 识别语言收紧为日语/英语并启用 Revision 3，减少简体汉字误偏；OCR 进度逐页平滑刷新。',
+        '新增 Linux 桌面版。Arch Linux 和 CachyOS 可通过 pacman 安装。',
+        'PDF 和 EPUB 新增原版视图，保留页面图像和书籍排版，可切换到重排视图。',
+        '扫描页的 OCR 假名使用透明底，横排显示在原字上方，竖排显示在原字右侧，并按印刷字形对齐。',
         '导出封面保留：EPUB、PDF 与 Word (.docx) 导出完整保留原书封面，可与逐句翻译对照导出同时生效。',
       ],
       en: [
-        'Offline Local Japanese OCR: Built-in complete NDLOCR-Lite models across platforms (preferring native Apple Vision on iOS/macOS) with vertical/horizontal layout detection, XY-Cut reading order, and source furigana filtering.',
-        'Scanned PDF & Multi-Image Import: Automatically OCRs scanned or hybrid PDFs, supports pasting screenshots and dropping images in Workbench, and groups numbered image sets into a book.',
+        'Faster offline OCR import: eliminated redundant scanned-PDF image decoding, added 4-session desktop caching and chunked stage-batched inference, WebGPU & multi-threaded WASM acceleration, and concurrent Apple Vision.',
+        'Upgraded OCR accuracy & layout reconstruction: first-line indent paragraphs, collinear fragment merging, spread & two-tier reading order, stronger ruby filtering, and automatic illustration retention for scanned books.',
+        'Tuned Apple Vision to ja-JP/en-US with Revision 3 to avoid Simplified Chinese substitutions, and smoothed per-page OCR progress.',
+        'Added a Linux desktop app with a pacman package for Arch Linux and CachyOS.',
+        'The new PDF and EPUB original view preserves page images and layout, with an option to switch to reflow.',
+        'OCR furigana uses a transparent background above horizontal text or right of vertical text, aligned to printed glyphs.',
         'Export Cover Preservation: Keeps original book covers across EPUB, PDF, and DOCX exports alongside bilingual line-by-line translations.',
       ],
     },

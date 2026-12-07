@@ -25,8 +25,11 @@ const DEFAULT_POLL_MS = 1_000;
 export function compareVersions(a: string, b: string): number {
   const cleanA = String(a ?? '').trim().replace(/^[vV]/, '');
   const cleanB = String(b ?? '').trim().replace(/^[vV]/, '');
-  const partsA = cleanA.length > 0 ? cleanA.split('.') : [];
-  const partsB = cleanB.length > 0 ? cleanB.split('.') : [];
+  const candidatePattern = /-rc\.(\d+)$/i;
+  const candidateA = cleanA.match(candidatePattern)?.[1];
+  const candidateB = cleanB.match(candidatePattern)?.[1];
+  const partsA = cleanA.replace(candidatePattern, '').split('.');
+  const partsB = cleanB.replace(candidatePattern, '').split('.');
   const len = Math.max(partsA.length, partsB.length);
 
   for (let i = 0; i < len; i++) {
@@ -37,7 +40,10 @@ export function compareVersions(a: string, b: string): number {
     if (numA > numB) return 1;
     if (numA < numB) return -1;
   }
-  return 0;
+  if (candidateA === candidateB) return 0;
+  if (candidateA === undefined) return 1;
+  if (candidateB === undefined) return -1;
+  return Math.sign(Number(candidateA) - Number(candidateB));
 }
 
 function isSupportedAssetName(name: unknown): name is string {
@@ -446,12 +452,21 @@ export interface PickDriverDeps {
   wifiOnly?: boolean;
 }
 
+interface DesktopUpdateWindow {
+  location?: { search?: string };
+  pywebview?: { api?: Partial<DesktopUpdateApi> };
+}
+
+function usesManualDesktopUpdates(win: DesktopUpdateWindow | undefined): boolean {
+  return new URLSearchParams(win?.location?.search).get('update') === 'manual';
+}
+
 /**
  * pywebview attaches `window.pywebview.api` a moment after the page loads (`pywebviewready`). A desktop
  * build must wait for it before choosing a driver, or it pins the manual one and never downloads.
  */
-export function desktopBridgeMissing(win: { pywebview?: { api?: Partial<DesktopUpdateApi> } } | undefined, platform: Platform): boolean {
-  return platform === 'desktop' && typeof win?.pywebview?.api?.update_download !== 'function';
+export function desktopBridgeMissing(win: DesktopUpdateWindow | undefined, platform: Platform): boolean {
+  return platform === 'desktop' && !usesManualDesktopUpdates(win) && typeof win?.pywebview?.api?.update_download !== 'function';
 }
 
 export function pickDriver(deps?: PickDriverDeps): UpdateDriver {
@@ -466,10 +481,9 @@ export function pickDriver(deps?: PickDriverDeps): UpdateDriver {
       : typeof window !== 'undefined'
         ? window
         : undefined
-  ) as {
+  ) as (DesktopUpdateWindow & {
     AndroidBridge?: Partial<AndroidUpdateBridge>;
-    pywebview?: { api?: Partial<DesktopUpdateApi> };
-  } | undefined;
+  }) | undefined;
 
   const platform = deps?.platform ?? getPlatform(win as Parameters<typeof getPlatform>[0]);
 
@@ -479,7 +493,7 @@ export function pickDriver(deps?: PickDriverDeps): UpdateDriver {
     });
   }
 
-  if (platform === 'desktop' && typeof win?.pywebview?.api?.update_download === 'function') {
+  if (platform === 'desktop' && !usesManualDesktopUpdates(win) && typeof win?.pywebview?.api?.update_download === 'function') {
     return createDesktopDriver(win.pywebview.api as DesktopUpdateApi);
   }
 

@@ -1,3 +1,56 @@
+# 🎏 浮く Uku Furigana V1.9.0-rc.4 发布说明 (Release Notes)
+
+## 本地 OCR 加速
+- **消除模型反复重载与扫描 PDF 双重解码**：扫描版 PDF 导入先进行轻量文本探测，跳过无效全页拆图；桌面端 4 模型会话常驻缓存，低内存/移动端改用分块分阶段批处理（`DEIM → PARSeq30 → 50 → 100`），大幅降低整本扫描书导入耗时与峰值内存。
+- **全平台硬件与并行加速**：支持 WebGPU 优先推理（不兼容设备自动静默回退 WASM）、桌面端启用跨源隔离多线程 WASM SIMD（`COOP` / `COEP: credentialless`）、零拷贝图像传输与向量化预处理/稀疏 Softmax，macOS / iOS Apple Vision 开启 2 路受控并发，OCR 进度逐页平滑刷新。
+
+## 识别准确度与排版重建
+- **识别纠偏**：修复横排单字/短词方框被误旋 90° 的问题，补充行裁剪安全留白与超长竖排行上下切分，清理多余 CJK 空格并保守修复片假名竖排长音；macOS / iOS Apple Vision 识别语言收紧为 `ja-JP` / `en-US` 并启用 Revision 3，消除简体汉字误偏；双页跨页（見開き）自动提升渲染分辨率至 2200px。
+- **排版与插图保留**：升级 `ocrLayout` 支持日语首行缩进（一字下げ）与行尾留白分段、同行/同栏碎片拼接、見開き双页与二段组阅读顺序、字符加权正文厚度与增强双层去振假名、竖排左右外边距柱/页码清理；扫描版 PDF 与多图导入自动保留彩页与正文插图，同时继续兼容原版视图字形对齐注音与缓存预填充。
+
+## English
+- **Faster Local Offline OCR**: Eliminated redundant Pass-1 image decoding on scanned PDFs, kept all 4 NDLOCR-Lite sessions resident on desktop, added chunked stage-batched inference (`DEIM → PARSeq30 → 50 → 100`) on low-memory devices, enabled lazy WebGPU acceleration with safe WASM fallback, enabled cross-origin isolated multi-threaded WASM SIMD on desktop, vectorized preprocessing/softmax, added 2-way Apple Vision concurrency, and smoothed per-page OCR progress reporting.
+- **Improved Recognition & Layout Reconstruction**: Fixed horizontal square-box over-rotation, added safe line-crop padding and vertical long-line splitting, tightened Apple Vision languages to `ja-JP`/`en-US` with Revision 3, boosted spread render resolution to 2200px, added first-line indent and end-margin paragraph detection, collinear fragment merging, spread/two-tier (二段組) reading order, weighted-body dual ruby filtering, vertical outer-margin folio cleanup, and scan illustration preservation alongside original-view glyph-aligned furigana.
+
+---
+
+# 🎏 浮く Uku Furigana V1.9.0-rc.3 发布说明 (Release Notes)
+
+## Linux
+
+- 新增 Linux 桌面版，内置日语词典和本地 OCR 模型。Arch Linux、CachyOS 可下载 `uku-furigana-1.9.0rc3-1-any.pkg.tar.zst`，运行 `sudo pacman -U ./uku-furigana-1.9.0rc3-1-any.pkg.tar.zst` 后从应用菜单启动。
+- 其他 Linux 发行版可使用 `Uku-Furigana-v1.9.0-rc.3-linux.tar.gz`。运行环境与启动方式见 [Linux 安装说明](https://github.com/Cheese-nya/uku-furigana/blob/v1.9.0-rc.3/docs/LINUX.md)。
+
+## 阅读器
+
+- PDF 原版视图按印刷字形对齐假名，修正 PDF 隐藏文字层多余空格造成的偏移和误读。
+- 扫描页的假名使用透明底。横排显示在正文上方，竖排显示在正文右侧。混合 PDF 已有可选文字的区域只显示一层注音。
+- 补齐 PDF 图像解码资源，改善 JBIG2 扫描书页的渲染。
+
+## English
+
+- Added a Linux desktop build, a native pacman package for Arch Linux and CachyOS, and a tarball for other distributions. The bundles include Japanese dictionaries and local OCR models.
+- Aligned original-layout PDF furigana to printed glyphs and corrected readings affected by spaces in extracted text.
+- Kept OCR furigana transparent and filtered duplicate readings where a mixed PDF has selectable text. Included the decoder assets needed for JBIG2 scanned pages.
+
+---
+
+# 🎏 浮く Uku Furigana V1.9.0-rc.2 发布说明 (Release Notes)
+
+## 改进与修复
+
+- PDF 和 EPUB 原版阅读保留页面图像和书籍排版，可切换到重排视图。
+- 扫描页经过本地 OCR 后，假名以透明底叠加在原页上。横排读音在原字上方，竖排读音在原字右侧。
+- 修复竖排 EPUB 注音造成的正文重叠，支持按 Escape 关闭查词浮层，并恢复 EPUB 内嵌样式表的多级引用。
+
+## English
+
+- The original PDF and EPUB reader preserves page images and book layout and offers a reflowed view.
+- After local OCR, furigana appears on a transparent overlay above horizontal text and to the right of vertical text.
+- Fixed overlapping base text under ruby in vertical EPUBs, enabled Escape to close word lookup, and restored nested EPUB stylesheet imports.
+
+---
+
 # 🎏 浮く Uku Furigana V1.9.0-rc.1 发布说明 (Release Notes)
 
 > **版本标签 (Tag)**: `v1.9.0-rc.1`

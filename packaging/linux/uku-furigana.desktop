@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Uku Furigana
+Comment=Read Japanese books with furigana
+Comment[zh_CN]=带假名注音的日语阅读器
+Exec=uku-furigana
+Icon=uku-furigana
+Terminal=false
+Categories=Education;Languages;

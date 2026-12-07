@@ -23,19 +23,12 @@ tag=$1 repo=$2 dest=$3
 incoming="$dest/.incoming-$tag"
 mkdir -p "$dest" "$incoming"
 base="https://github.com/$repo/releases/download/$tag"
-files=(
-  "Uku-Furigana-$tag-windows.exe"
-  "Uku-Furigana-$tag-macos-arm64.dmg"
-  "Uku-Furigana-$tag-macos-x86_64.dmg"
-  "Uku-Furigana-$tag.apk"
-  "Uku-Furigana-web-$tag.zip"
-  "SHA256SUMS.txt"
-)
-
-for f in "${files[@]}"; do
+curl -fsSL --retry 3 --connect-timeout 15 -o "$incoming/SHA256SUMS.txt" "$base/SHA256SUMS.txt"
+while read -r sum f; do
+  [[ $sum =~ ^[a-f0-9]{64}$ && $f =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]+$ ]] || { echo "Invalid checksum entry" >&2; exit 1; }
   echo "fetch $f"
   curl -fsSL --retry 3 --connect-timeout 15 -o "$incoming/$f" "$base/$f"
-done
+done < "$incoming/SHA256SUMS.txt"
 
 echo "verify"
 ( cd "$incoming" && sha256sum -c SHA256SUMS.txt )

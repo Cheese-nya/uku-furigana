@@ -1,5 +1,5 @@
 // Copies runtime files that live in node_modules into public/vendor/ (gitignored), so the
-// static export serves them: the pdf.js worker and CMaps, onnxruntime-web WASM files, and
+// static export serves them: the pdf.js worker, CMaps, fonts and image decoders, onnxruntime-web WASM files, and
 // (unless UKU_SKIP_OCR_MODELS=1) the NDLOCR-Lite ONNX models.
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -39,6 +39,7 @@ const chrome99Polyfills = [
 writeFileSync(join(target, 'pdf.worker.min.js'), chrome99Polyfills + patchedWorker);
 cpSync(join(pdfjs, 'cmaps'), join(target, 'cmaps'), { recursive: true });
 cpSync(join(pdfjs, 'standard_fonts'), join(target, 'standard_fonts'), { recursive: true });
+cpSync(join(pdfjs, 'wasm'), join(target, 'wasm'), { recursive: true });
 console.log('==> pdf.js runtime copied to public/vendor/pdfjs');
 
 const ortDist = join(root, 'node_modules', 'onnxruntime-web', 'dist');

@@ -692,6 +692,7 @@ export async function importEpub(
     }
   }
 
+  const nonNavSpineCount = spineItems.filter(item => !item.properties.includes('nav')).length;
   const lines: string[] = [];
   const overrides: RubyOverride[] = [];
   const images: ImportedBookImage[] = [];
@@ -700,6 +701,7 @@ export async function importEpub(
   const elementStartLine = new Map<string, number>();
   const headingFallbackChapters: ImportedChapter[] = [];
   let textLineCount = 0;
+  let hasVisualSpineItem = false;
 
   for (let spineIndex = 0; spineIndex < spineItems.length; spineIndex += 1) {
     throwIfAborted(options.signal);
@@ -709,10 +711,35 @@ export async function importEpub(
     if (spineItem.properties.includes('nav')) continue;
     const xhtmlFile = zip.file(spineItem.zipPath);
     if (!xhtmlFile) continue;
+
+    if (spineItem.mediaType.startsWith('image/') && spineItem.mediaType !== 'image/svg+xml') {
+      hasVisualSpineItem = true;
+      if (coverZipPath && nonNavSpineCount > 1 && spineItem.zipPath === coverZipPath) {
+        continue;
+      }
+      fileStartLine.set(spineItem.zipPath, lines.length);
+      let imgId = imageIdByPath.get(spineItem.zipPath);
+      if (!imgId) {
+        imgId = `img-${images.length + 1}`;
+        imageIdByPath.set(spineItem.zipPath, imgId);
+        report(options, { stage: 'images', current: images.length + 1, total: images.length + 1 });
+        images.push({
+          id: imgId,
+          mime: spineItem.mediaType || mimeFromExtension(spineItem.zipPath),
+          data: await xhtmlFile.async('uint8array'),
+        });
+      }
+      lines.push(imageLine(imgId));
+      continue;
+    }
+
     const xhtmlSource = await readZipText(xhtmlFile);
     const doc = parseXhtml(xhtmlSource, parser);
     const body = findElements(doc, 'body')[0] || doc.documentElement;
     if (!body) continue;
+    if (spineItem.properties.includes('svg') || spineItem.mediaType === 'image/svg+xml' || findElements(body, 'svg').length > 0) {
+      hasVisualSpineItem = true;
+    }
 
     const spineDir = dirname(spineItem.zipPath);
     for (const styleEl of findElements(doc, 'style')) {
@@ -845,8 +872,13 @@ export async function importEpub(
     flushCurrentLine();
     spineEntries.push(...deferredEntries);
 
+    if (spineEntries.some(entry => entry.kind === 'image')) {
+      hasVisualSpineItem = true;
+    }
+
     if (
       coverZipPath &&
+      nonNavSpineCount > 1 &&
       spineEntries.length === 1 &&
       spineEntries[0].kind === 'image' &&
       spineEntries[0].zipPath === coverZipPath
@@ -903,8 +935,11 @@ export async function importEpub(
     }
   }
 
-  if (textLineCount === 0) {
+  if (textLineCount === 0 && images.length === 0 && !hasVisualSpineItem) {
     throw new ImportError('empty-book', 'EPUB has no reading text');
+  }
+  if (textLineCount === 0 && !fixedLayout) {
+    warnings.push({ code: 'low-text' });
   }
 
   report(options, { stage: 'chapters', current: 1, total: 1 });

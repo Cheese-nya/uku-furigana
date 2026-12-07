@@ -6,6 +6,7 @@
    - `package.json` 与 `package-lock.json` 的 `version`
    - `android/AndroidManifest.xml` 的 `versionName`，并把 `versionCode` 加 1
    - `ios/App/App.xcodeproj/project.pbxproj` 的 `MARKETING_VERSION`（以及构建号）
+   - `packaging/linux/PKGBUILD` 的 `_version`
 2. 更新 `RELEASE_NOTES.md`，合并到 `main`。
 3. 打标签并推送：
    ```bash
@@ -14,6 +15,8 @@
 4. GitHub Actions（`.github/workflows/release.yml`）会运行测试、构建，并把文件发布到 Releases：
    - `Uku-Furigana-vX.Y.Z-windows.exe`：Windows 桌面版（由 GitHub 的 Windows 云端机器构建，**未做代码签名**，首次运行可能出现 SmartScreen 提示）
    - `Uku-Furigana-web-vX.Y.Z.zip`：静态网页包
+   - `Uku-Furigana-vX.Y.Z-linux.tar.gz`：通用 Linux 桌面包
+   - `uku-furigana-*.pkg.tar.zst`：Arch Linux 安装包
    - `Uku-Furigana-vX.Y.Z.apk`：已签名 APK（需要下面的两个 Secret）
    - `SHA256SUMS.txt`：校验值
 
@@ -96,6 +99,7 @@ https://github.com/Cheese-nya/uku-furigana/releases/latest/download/<文件名>
 
 ```bash
 npm run build:web                                         # out/
+bash scripts/build-linux.sh                               # Linux 压缩包
 pip install -r requirements-desktop.txt && npm run package:exe   # Windows 上生成 UkuFurigana.exe
 ANDROID_KEYSTORE=~/keys/uku-release.jks bash scripts/build-apk.sh # UkuFurigana.apk（会提示输入密码）
 ```

@@ -34,10 +34,15 @@ export interface OcrRawBox {
   vertical: boolean;
   /** Optional NDLOCR-Lite DEIM predicted character bucket (3: <=30, 2: <=50, 1: <=100). */
   predCharCount?: number;
+  /** Character boundaries along the line, in fractions of this box. */
+  glyphEdges?: number[];
+  /** Ink edges across the line, from left to right or top to bottom, in fractions of this box. */
+  inkAcross?: [number, number];
 }
 
 export interface OcrPageResult {
   pageIndex?: number;
+  glyphLayoutVersion?: number;
   pageWidth: number;
   pageHeight: number;
   boxes: OcrRawBox[];
