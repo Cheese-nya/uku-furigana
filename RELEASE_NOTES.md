@@ -1,3 +1,19 @@
+# 🎏 浮く Uku Furigana V1.9.0-rc.6 发布说明 (Release Notes)
+
+## 原图嵌字与密排优化
+- **原印振假名边界修正**：收紧原书已印振假名的归属判定边界，修复已有振假名误吞相邻未注音汉字的问题。
+- **密集排版避让与性能**：优化多词避让、页边对齐与字号缩让策略，减少密排场景下不必要的注音隐藏，并大幅降低遮挡检测中的字宽重复测量开销。
+
+## 本地 OCR 识别与导入批处理
+- **竖排漏标点复核**：对竖排短行增加漏标点复检机制（复检失败自动回退首次结果），改善后续分词、读音判定与注音定位偏移。
+- **导入去重与内存边界**：消除扫描页重复 OCR 识别并收紧混合 PDF 未覆盖大图触发阈值，限制纯图 EPUB 导入批量光栅化的峰值内存占用；部分页面识别失败时保留已成功页面结果，非 Web 端启用内置模型缓存标记。
+
+## English
+- **Original-Page Furigana & Dense Typesetting**: Tightened printed-ruby attribution boundaries so adjacent unannotated kanji are no longer suppressed; refined dense-layout staggering, edge alignment, and sizing to retain more visible furigana while cutting redundant occlusion glyph measurements.
+- **Vertical OCR Punctuation & Bounded Import Batches**: Added optional vertical punctuation re-verification for short vertical lines (safely falling back to the primary reading on error) to improve tokenization and placement; eliminated duplicate scan OCR passes, tightened uncovered raster thresholds on hybrid PDFs, bounded batch rasterization memory for image EPUBs, preserved partial page results on per-page errors, and enabled bundled model caching off-web.
+
+---
+
 # 🎏 浮く Uku Furigana V1.9.0-rc.5 发布说明 (Release Notes)
 
 ## 原图振假名重排与去重

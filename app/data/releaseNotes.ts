@@ -12,19 +12,19 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
-    version: '1.9.0-rc.5',
-    date: '2026-12-07',
+    version: '1.9.0-rc.6',
+    date: '2026-12-14',
     items: {
       'zh-CN': [
-        '原图注音去重与联合避让排版：自动识别原书已印振假名与傍点并避免重复叠加，按段落语义回投原页，支持斜行/密排联合错位避让，无法无遮挡落位的词条支持点按直接查看读音。',
-        '混合 PDF 与纯图 EPUB：自动替换透明隐藏 OCR 文字层，保留未覆盖大图区域混合 OCR 缓存，支持纯图 EPUB 导入期批量预热并兼容旧版 OCR 缓存。',
+        '原图嵌字与密排优化：收紧原印振假名归属边界避免相邻汉字漏标，优化密排避让、页边对齐与字号缩让以减少注音隐藏，并大幅降低遮挡字宽测量开销；无法无遮挡落位的词条仍支持点按直接查看读音。',
+        '本地 OCR 识别与导入边界：为竖排短行补充漏标点复检与安全回退、消除扫描页重复识别并收紧混合 PDF 未覆盖大图阈值，限制纯图 EPUB 批量光栅化内存占用并保留部分成功页面结果，非 Web 端启用内置模型缓存标记。',
         '桌面端按需高精度字级定位（实验性）：支持离线下载/断点续传/移除 `findtextCenterNet` 定位模型，按页局部精修难点汉字框并在空闲时自动释放内存。',
         '本地 OCR 导入加速与布局重建：支持 WebGPU / 多线程 WASM SIMD 加速与 Apple Vision 并发，自动保留彩页插图、首行缩进分段与見開き/二段组阅读顺序。',
         '新增 Linux 桌面版（含 Arch Linux pacman 包）、PDF/EPUB 原版与重排双视图，以及保留原书封面的多格式导出。',
       ],
       en: [
-        'Original-page furigana deduplication & joint placement: attributes source printed rubies (keeping bouten obstacle-only), projects paragraph readings back to line boxes with PAV staggering & ink-mask checks, and lets readers tap dense unplaced words directly.',
-        'Hybrid PDFs & image EPUBs: replaces invisible OCR transcripts, retains hybrid OCR on uncovered raster regions, pre-OCRs image EPUBs on import, and stays compatible with legacy OCR caches.',
+        'Original-page furigana & dense typesetting: tightened printed-ruby boundaries so adjacent unannotated kanji keep their readings, refined staggering, edge alignment, and sizing to reduce hidden rubies, cut occlusion measurement overhead, and keep dense unplaced words tappable.',
+        'Vertical OCR & bounded import batches: added vertical punctuation re-verification with safe fallback, removed duplicate scan OCR passes, tightened uncovered raster thresholds on hybrid PDFs, bounded image-EPUB batch rasterization memory while retaining partial page results, and enabled bundled model caching off-web.',
         'Desktop precision glyph alignment (experimental): optional on-demand findtextCenterNet model download/resume/removal refines skewed, dense, or ruby-heavy lines per active page and releases memory when idle.',
         'Faster offline OCR & layout reconstruction: lazy WebGPU / multi-threaded WASM SIMD and concurrent Apple Vision, automatic illustration retention, first-line indent paragraphs, and spread/two-tier reading order.',
         'Linux desktop bundle (including Arch Linux pacman package), original/reflow PDF & EPUB reader modes, and cover-preserving exports.',
