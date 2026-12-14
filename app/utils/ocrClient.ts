@@ -4,6 +4,7 @@ import type {
   OcrWorkerRequest,
   OcrWorkerResponse,
 } from '../workers/ocrProtocol';
+import { getPlatform } from './appInfo';
 import type { OcrPageResult, OcrProgress } from './ocrTypes';
 
 type PendingTask =
@@ -164,6 +165,7 @@ export class OcrWorkerClient {
           modelBaseUrl: resolveVendorUrl('ndlocr-lite'),
           ortBaseUrl: resolveVendorUrl('ort'),
           lowMemory: detectLowMemory(),
+          bundled: getPlatform() !== 'web',
         };
         worker.postMessage(initReq);
       } catch (error) {

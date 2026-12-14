@@ -222,7 +222,8 @@ function resolveWordSpan(
 
 /**
  * Pool-Adjacent-Violators (isotonic regression) minimizing sum_i (c_i - target_i)^2
- * subject to c_{i+1} - c_i >= sep_i, then clamping each c_i to [minC_i, maxC_i].
+ * subject to c_{i+1} - c_i >= sep_i and minC_i <= c_i <= maxC_i.
+ * Clamp each pooled block to its feasible interval so a page edge can move its neighbours.
  */
 function solveStaggeredCenters(
   targets: readonly number[],
@@ -233,24 +234,26 @@ function solveStaggeredCenters(
 ): number[] | null {
   const n = targets.length;
   if (n === 0) return [];
-  if (n === 1) {
-    const c = Math.max(minCenters[0], Math.min(maxCenters[0], targets[0]));
-    return [c];
-  }
   const offsets = new Array<number>(n).fill(0);
   for (let i = 1; i < n; i += 1) {
     offsets[i] = offsets[i - 1] + (widths[i - 1] + widths[i]) / 2 + minGap;
   }
-  const blocks: Array<{ sum: number; count: number; value: number }> = [];
+  const blocks: Array<{ sum: number; count: number; value: number; lo: number; hi: number }> = [];
   for (let i = 0; i < n; i += 1) {
     const shifted = targets[i] - offsets[i];
-    blocks.push({ sum: shifted, count: 1, value: shifted });
+    const lo = minCenters[i] - offsets[i];
+    const hi = maxCenters[i] - offsets[i];
+    if (lo > hi) return null;
+    blocks.push({ sum: shifted, count: 1, lo, hi, value: Math.max(lo, Math.min(hi, shifted)) });
     while (blocks.length >= 2 && blocks[blocks.length - 2].value > blocks[blocks.length - 1].value) {
       const right = blocks.pop()!;
       const left = blocks[blocks.length - 1];
       left.sum += right.sum;
       left.count += right.count;
-      left.value = left.sum / left.count;
+      left.lo = Math.max(left.lo, right.lo);
+      left.hi = Math.min(left.hi, right.hi);
+      if (left.lo > left.hi) return null;
+      left.value = Math.max(left.lo, Math.min(left.hi, left.sum / left.count));
     }
   }
   const centers: number[] = [];
@@ -258,16 +261,9 @@ function solveStaggeredCenters(
   for (const block of blocks) {
     for (let k = 0; k < block.count; k += 1) {
       const c = block.value + offsets[idx];
-      if (c < minCenters[idx] - 1e-4 || c > maxCenters[idx] + 1e-4) {
-        return null;
-      }
       centers.push(Math.max(minCenters[idx], Math.min(maxCenters[idx], c)));
       idx += 1;
     }
-  }
-  for (let i = 1; i < n; i += 1) {
-    const req = (widths[i - 1] + widths[i]) / 2 + minGap;
-    if (centers[i] - centers[i - 1] < req - 1e-3) return null;
   }
   return centers;
 }
@@ -285,7 +281,7 @@ export function layoutOcrReadings(
 ): OcrPlacementResult {
   const placements = new Map<string, OcrRubyPlacement>();
   const unplacedKeys = new Set<string>();
-  if (!(scaleX > 0 && scaleY > 0) || !(width > 0 && height > 0)) {
+  if (!words.length || !(scaleX > 0 && scaleY > 0) || !(width > 0 && height > 0)) {
     for (const w of words) unplacedKeys.add(w.key);
     return { placements, unplacedKeys };
   }
@@ -297,7 +293,9 @@ export function layoutOcrReadings(
 
   const inkMask = opts.inkMask;
   const ink = readOcrInk(inkMask);
-  const standard = boxes.map(box => lineGeometryFor(box));
+  // Precision cells improve the inline anchor. Use the original scan for cross-axis ink clearance.
+  const standard = boxes.map((box, i) => box.lineGeometry && box.lineGeometry === geometries[i]
+    ? box.lineGeometry : lineGeometryFor(box));
   const body = boxes.map((box, i) => {
     const { angle, cells } = standard[i];
     const along = box.vertical ? box.y : box.x;
@@ -356,7 +354,9 @@ export function layoutOcrReadings(
       baseEnd: number;
       baseCenter: number;
       crossInk: number;
+      clearances: number[];
       baseFont: number;
+      widthAt: (font: number) => number;
     }
 
     const prepared: PreparedWord[] = [];
@@ -377,7 +377,21 @@ export function layoutOcrReadings(
       // W3C Simple Ruby: start around half the body font size (allow up to 0.56 on small <13px lines so 6px stays clear).
       const targetRatio = word.fontSize < 13 ? 0.56 : 0.5;
       const baseFont = Math.min(22, Math.max(6, Math.round(word.fontSize * targetRatio * 2) / 2));
-      prepared.push({ word, baseStart, baseEnd, baseCenter, crossInk, baseFont });
+      // Canvas text measurement is independent of candidate position and compression.
+      const widths = new Map<number, number>();
+      const widthAt = (font: number) => {
+        const cached = widths.get(font);
+        if (cached !== undefined) return cached;
+        const width = measure(word.reading, vertical, font) / alongScale;
+        widths.set(font, width);
+        return width;
+      };
+      const clearances = [1, 1.75, 2.5, 3.25];
+      // A sparse stroke may register only in the page ink mask. Also try just outside the
+      // original line rectangle before shrinking the reading or hiding it.
+      const outerEdge = (vertical ? 1 - crossInk : crossInk) * thickness * crossScale + 1;
+      if (ink && outerEdge > 3.25) clearances.push(outerEdge);
+      prepared.push({ word, baseStart, baseEnd, baseCenter, crossInk, clearances, baseFont, widthAt });
     }
 
     if (prepared.length === 0) continue;
@@ -388,7 +402,7 @@ export function layoutOcrReadings(
       fontSize: number,
       inlineScale: number,
     ): { placement: OcrRubyPlacement; polygon: Quad } | null => {
-      const naturalWidth = measure(entry.word.reading, vertical, fontSize) / alongScale;
+      const naturalWidth = entry.widthAt(fontSize);
       if (!Number.isFinite(naturalWidth) || naturalWidth <= 0) return null;
       const reading = naturalWidth * inlineScale;
       const start = centre - reading / 2;
@@ -401,7 +415,7 @@ export function layoutOcrReadings(
       const overlap = Math.min(end, entry.baseEnd) - Math.max(start, entry.baseStart);
       if (overlap < Math.min(reading, entry.baseEnd - entry.baseStart) * 0.55) return null;
 
-      for (const clearance of [1, 1.75, 2.5, 3.25]) {
+      for (const clearance of entry.clearances) {
         const anchor = across + entry.crossInk * thickness + (vertical ? clearance : -clearance) / crossScale;
         const other = anchor + (vertical ? 1 : -1) * fontSize / crossScale;
         const near = Math.min(anchor, other);
@@ -443,14 +457,14 @@ export function layoutOcrReadings(
     const minGap = 1.5 / alongScale;
     const clusters: PreparedWord[][] = [];
     for (const item of prepared) {
-      const w = measure(item.word.reading, vertical, item.baseFont) / alongScale;
+      const w = item.widthAt(item.baseFont);
       const current = clusters.at(-1);
       if (!current) {
         clusters.push([item]);
         continue;
       }
       const prev = current[current.length - 1];
-      const prevW = measure(prev.word.reading, vertical, prev.baseFont) / alongScale;
+      const prevW = prev.widthAt(prev.baseFont);
       if (prev.baseCenter + prevW / 2 + minGap > item.baseCenter - w / 2) {
         current.push(item);
       } else {
@@ -466,7 +480,7 @@ export function layoutOcrReadings(
         const effectiveFonts = cluster.map(c => Math.min(c.baseFont, fontSize));
         for (const inlineScale of [1, 0.92, 0.84]) {
           const rubyWidths = cluster.map((c, idx) => {
-            const nat = measure(c.word.reading, vertical, effectiveFonts[idx]) / alongScale;
+            const nat = c.widthAt(effectiveFonts[idx]);
             return Number.isFinite(nat) && nat > 0 ? nat * inlineScale : 0;
           });
           if (rubyWidths.some(w => w <= 0)) continue;
@@ -479,8 +493,9 @@ export function layoutOcrReadings(
             const rubyEm = effectiveFonts[i] / alongScale;
             const maxShift = Math.min((c.baseEnd - c.baseStart) * 0.48 + rubyEm * 0.55, 1.35 * rubyEm);
             const maxInline = vertical ? height : width;
-            minCenters.push(Math.max(w / 2, c.baseCenter - maxShift));
-            maxCenters.push(Math.min(maxInline - w / 2, c.baseCenter + maxShift));
+            const minOverlap = Math.min(w, c.baseEnd - c.baseStart) * 0.55;
+            minCenters.push(Math.max(w / 2, c.baseCenter - maxShift, c.baseStart + minOverlap - w / 2));
+            maxCenters.push(Math.min(maxInline - w / 2, c.baseCenter + maxShift, c.baseEnd - minOverlap + w / 2));
           }
 
           const centers = solveStaggeredCenters(

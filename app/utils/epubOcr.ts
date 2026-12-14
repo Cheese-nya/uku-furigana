@@ -1,7 +1,9 @@
 import type { ImportedBook, ImportOptions } from './bookAssets';
 import { openEpubPackage } from './epubPackage';
 import { throwIfAborted } from './importErrors';
-import { recognizePagesWithService } from './ocrService';
+import { recognizeImportBatch } from './ocrService';
+
+const EPUB_OCR_CHUNK_SIZE = 8;
 
 export async function rasterizeEpubImage(image: { blobUrl: string }, signal?: AbortSignal): Promise<HTMLCanvasElement> {
   const img = new Image();
@@ -31,67 +33,81 @@ export async function rasterizeEpubImage(image: { blobUrl: string }, signal?: Ab
 export async function prepareEpubOcr(data: ArrayBuffer, paths: Set<string>, options: ImportOptions) {
   const pages: NonNullable<ImportedBook['ocrPages']> = [];
   let failed = 0;
+  throwIfAborted(options.signal);
   const pkg = await openEpubPackage(data);
+  const batch: Array<{
+    pageIndex: number;
+    pageKey: string;
+    canvas: HTMLCanvasElement;
+    spineIndex: number;
+    endsSpine: boolean;
+  }> = [];
+  const releaseBatch = () => {
+    for (const { canvas } of batch) canvas.width = canvas.height = 0;
+    batch.length = 0;
+  };
   try {
     const candidates = pkg.spine.flatMap((item, index) => (paths.has(item.zipPath) ? [index] : []));
-    const items: Array<{ pageIndex: number; pageKey: string; canvas: HTMLCanvasElement }> = [];
-    for (const [position, index] of candidates.entries()) {
+    const total = candidates.length;
+    if (total) options.onProgress?.({ stage: 'ocr', current: 0, total });
+    let processed = 0;
+    let nextPage = 0;
+    const finishSpine = () => {
+      processed += 1;
+      options.onProgress?.({ stage: 'ocr', current: processed, total });
+    };
+    const flush = async () => {
+      if (!batch.length) return;
+      const results = await recognizeImportBatch(batch, { signal: options.signal });
       throwIfAborted(options.signal);
-      options.onProgress?.({ stage: 'ocr', current: position, total: candidates.length });
+      for (const [i, item] of batch.entries()) {
+        const pageResult = results[i];
+        if (pageResult) pages.push({ pageKey: item.pageKey, pageResult });
+        else failed += 1;
+        if (item.endsSpine) finishSpine();
+      }
+      releaseBatch();
+    };
+
+    for (const index of candidates) {
+      throwIfAborted(options.signal);
       const chapter = await pkg.renderSpineItem(index);
-      if (!chapter.isImageOnly) continue;
-      for (const image of chapter.images) {
-        let canvas: HTMLCanvasElement | undefined;
+      throwIfAborted(options.signal);
+      for (const image of chapter.isImageOnly ? chapter.images : []) {
+        // A single XHTML file can contain an entire volume. Bound decoded canvases by image count.
+        if (batch.length === EPUB_OCR_CHUNK_SIZE) await flush();
+        throwIfAborted(options.signal);
+        let canvas: HTMLCanvasElement;
         try {
           canvas = await rasterizeEpubImage(image, options.signal);
-          if (canvas.width <= 64 || canvas.height <= 64) {
-            canvas.width = canvas.height = 0;
-            continue;
-          }
-          items.push({
-            pageIndex: items.length,
-            pageKey: `epub:${chapter.zipPath}#${image.imageKey}`,
-            canvas,
-          });
         } catch {
-          if (canvas) canvas.width = canvas.height = 0;
           throwIfAborted(options.signal);
           failed += 1;
+          continue;
         }
+        if (canvas.width <= 64 || canvas.height <= 64) {
+          canvas.width = canvas.height = 0;
+          continue;
+        }
+        batch.push({
+          pageIndex: nextPage++,
+          pageKey: `epub:${chapter.zipPath}#${image.imageKey}`,
+          canvas,
+          spineIndex: index,
+          endsSpine: false,
+        });
       }
+      // This package is private to the importer. The canvases now own all pixels needed by OCR.
+      pkg.releaseRenderedAssets();
+      const last = batch.at(-1);
+      if (last?.spineIndex === index) last.endsSpine = true;
+      else finishSpine();
     }
-
-    if (items.length > 0) {
-      try {
-        const recognized = await recognizePagesWithService(
-          items.map(({ pageIndex, canvas }) => ({ pageIndex, canvas })),
-          {
-            signal: options.signal,
-            onProgress: ({ completed, total }) => {
-              options.onProgress?.({ stage: 'ocr', current: completed, total });
-            },
-          },
-        );
-        for (let i = 0; i < items.length; i += 1) {
-          const pageResult = recognized[i];
-          if (pageResult) {
-            pages.push({ pageKey: items[i].pageKey, pageResult });
-          } else {
-            failed += 1;
-          }
-        }
-      } catch (error) {
-        throwIfAborted(options.signal);
-        failed += items.length;
-        throw error;
-      } finally {
-        for (const item of items) {
-          item.canvas.width = item.canvas.height = 0;
-        }
-      }
-    }
+    await flush();
+    throwIfAborted(options.signal);
+    return { pages, failed };
   } finally {
+    releaseBatch();
     pkg.dispose();
   }
-  return { pages, failed };
 }

@@ -17,6 +17,9 @@ const {
   normalizeOcrJapaneseText,
   cleanParseqJapaneseSpaces,
   recognitionRegions,
+  isVerticalOcrCrop,
+  findMissingVerticalMark,
+  verifyVerticalMark,
 } = loadTypescript('../app/utils/ndlocrCodec.ts');
 
 /** Naive reference implementation of DEIM preprocess for numerical equivalence checks. */
@@ -379,6 +382,26 @@ test('detectDeimPageVertical votes using elongated recognizable boxes and ignore
   assert.equal(detectDeimPageVertical(vertPage), true);
 });
 
+test('a single line with competing DEIM labels is recognized once, without merging adjacent lines or ruby', () => {
+  const line = { className: 'line_title', role: 'title', confidence: 0.48, box: [109, 260, 1043, 303], predCharCount: 3, vertical: false };
+  const body = { ...line, className: 'line_main', role: 'main', confidence: 0.85 };
+  const next = { ...body, box: [109, 310, 1043, 353] };
+  const ruby = { ...body, className: 'block_rubi', role: 'ruby' };
+  const region = { ...body, className: 'text_block', role: 'unknown', box: [105, 240, 1048, 380] };
+  // The same physical line must not count twice when testing whether a larger region contains two lines.
+  assert.deepEqual(recognitionRegions([line, body, ruby, region]), [body, ruby, region]);
+  assert.deepEqual(recognitionRegions([body, line, { ...body }, next, region]), [body, next]);
+});
+
+test('printed annotations cannot outvote body lines or turn near-square glyphs sideways', () => {
+  const body = { className: 'line_main', role: 'main', box: [0, 0, 400, 40], vertical: false };
+  const mark = { className: 'block_rubi', role: 'ruby', box: [50, 0, 60, 35], vertical: true };
+  assert.equal(detectDeimPageVertical([body, mark, { ...mark, box: [100, 0, 110, 36] }]), false);
+  assert.equal(isVerticalOcrCrop(29, 32, false), false);
+  assert.equal(isVerticalOcrCrop(32, 29, true), true);
+  assert.equal(isVerticalOcrCrop(32, 70, false), true);
+});
+
 test('decodeParseqLogits decodes tokens until EOS index 0 and sparse softmax matches exact softmax', () => {
   const charset = ['あ', 'い', '、', 'う']; // EOS=0, idx 1='あ', 2='い', 3='、', 4='う'
   const vocabSize = 5;
@@ -464,6 +487,42 @@ test('normalizeOcrJapaneseText cleans CJK/punctuation spaces, preserves ASCII sp
   assert.equal(normalizeOcrJapaneseText('A|B | C'), 'A|B | C');
   assert.equal(normalizeOcrJapaneseText('　吾輩 は 猫 で ある 。'), '　吾輩は猫である。');
   assert.equal(cleanParseqJapaneseSpaces('これ は 、 テスト です 。'), 'これは、テストです。');
+});
+
+test('a vertical punctuation recheck requires both a better grid and a compact mark inside the missing cell', () => {
+  const text = '帰り道街の明かりを見た。';
+  const width = 32;
+  const height = (text.length + 1) * width;
+  const rgba = new Uint8ClampedArray(width * height * 4).fill(255);
+  const crop = { width, height, rgba, box: [0, 0, width, height] };
+  const fill = (pos, left, top, w, h) => {
+    for (let y = pos * width + top; y < pos * width + top + h; y++) {
+      for (let x = left; x < left + w; x++) {
+        const i = (y * width + x) * 4;
+        rgba.fill(0, i, i + 3);
+      }
+    }
+  };
+  for (let i = 0; i <= text.length; i++) if (i !== 3) fill(i, 5, 4, 20, 24);
+  assert.equal(findMissingVerticalMark(crop, text), null, 'blank space is not punctuation');
+  fill(3, 22, 4, 5, 6);
+  assert.equal(findMissingVerticalMark(crop, text), 3);
+  assert.equal(findMissingVerticalMark(crop, '帰り道、街の明かりを見た。'), null);
+  assert.equal(findMissingVerticalMark(crop, 'ABC街の明かりを見た。'), null);
+  fill(3, 5, 4, 20, 24);
+  assert.equal(findMissingVerticalMark(crop, text), null, 'do not guess an omitted full-sized character');
+});
+
+test('only a second reading that confirms a single punctuation mark at the observed position can change OCR', () => {
+  const first = { text: '帰り道街の明かりを見た。', confidence: 0.96, rawLength: 12 };
+  const second = { text: '帰り道、街の明かりを見た。', confidence: 0.98, rawLength: 13 };
+  assert.deepEqual(verifyVerticalMark(first, second, 3), second);
+  assert.deepEqual(verifyVerticalMark(first, { ...second, text: second.text.replace('、', ',') }, 3), second);
+  assert.equal(verifyVerticalMark(first, second, 5), first);
+  assert.equal(verifyVerticalMark(first, { ...second, confidence: 0.5 }, 3), first);
+  assert.equal(verifyVerticalMark(first, { ...second, text: second.text.replace('街', '町') }, 3), first);
+  assert.equal(verifyVerticalMark(first, { ...second, text: second.text.replace('、', 'に') }, 3), first);
+  assert.equal(verifyVerticalMark(first, first, 3), first);
 });
 
 test('recognitionRegions skips text_block regions already covered by line_* detections and keeps ruby/orphan blocks', () => {

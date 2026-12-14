@@ -1,7 +1,7 @@
 import { getPlatform } from './appInfo';
 import { logEvent } from './appLog';
 import { withOcrGlyphLayout } from './ocrGlyphLayout';
-import { throwIfAborted } from './importErrors';
+import { ImportError, isAbortError, throwIfAborted } from './importErrors';
 import { loadOcrSettings } from './ocrSettings';
 import type { OcrEngineUsed, OcrPageResult, OcrProgress, OcrRawBox } from './ocrTypes';
 
@@ -271,9 +271,8 @@ export async function recognizePagesWithService(
         const slot = chunkSlots[i];
         const item = items[slot];
         const res = batchResults[i];
-        if (res) {
-          recordDone(slot, item.pageIndex, res);
-        }
+        if (!res) throw new Error('OCR worker returned an incomplete batch');
+        recordDone(slot, item.pageIndex, res);
       }
     }
   };
@@ -298,13 +297,13 @@ export async function recognizePagesWithService(
           const visionResult = await recognizeCanvasWithAppleVision(item.canvas, options.signal);
           recordDone(slot, item.pageIndex, attachOcrGlyphLayout(visionResult, item.canvas));
         } catch (error) {
+          visionFallbackActive = true;
           if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
             throw error;
           }
           if (enginePref === 'apple-vision') {
             throw error;
           }
-          visionFallbackActive = true;
           if (!loggedFallback) {
             loggedFallback = true;
             logEvent(
@@ -318,7 +317,13 @@ export async function recognizePagesWithService(
       }
     };
 
-    await Promise.all(Array.from({ length: concurrency }, () => runVisionWorker()));
+    // A sibling can still be reading its canvas when the other request fails.
+    // Drain in-flight jobs before the importer retries or releases those canvases.
+    const workers = await Promise.allSettled(Array.from({ length: concurrency }, () => runVisionWorker()));
+    throwIfAborted(options.signal);
+    for (const worker of workers) {
+      if (worker.status === 'rejected') throw worker.reason;
+    }
 
     if (visionFallbackActive) {
       const remainingSlots: number[] = [];
@@ -334,6 +339,54 @@ export async function recognizePagesWithService(
   const allSlots = Array.from({ length: total }, (_, idx) => idx);
   await runNdlocrSlots(allSlots);
   return results as OcrPageResult[];
+}
+
+/** Preserve finished pages across a batch failure. Import batches use distinct source page indices. */
+export async function recognizeImportBatch(
+  items: readonly RecognizePagesItem[],
+  options: Pick<RecognizePagesOptions, 'signal' | 'engine' | 'filterRuby' | 'chunkSize'> & {
+    onPageSettled?: (pageIndex: number) => void;
+    requireSuccess?: boolean;
+  } = {},
+): Promise<Array<OcrPageResult | null>> {
+  const { onPageSettled, requireSuccess, ...settings } = options;
+  const completed = new Map<number, OcrPageResult>();
+  const checkFailure = (error: unknown) => {
+    throwIfAborted(settings.signal);
+    if (requireSuccess || isAbortError(error) || (error instanceof ImportError && error.code === 'cancelled')) throw error;
+  };
+  try {
+    return await recognizePagesWithService(items, {
+      ...settings,
+      onPageDone: (index, result) => {
+        completed.set(index, result);
+        onPageSettled?.(index);
+      },
+    });
+  } catch (error) {
+    checkFailure(error);
+  }
+
+  const results: Array<OcrPageResult | null> = [];
+  for (const { pageIndex, canvas } of items) {
+    throwIfAborted(settings.signal);
+    const done = completed.get(pageIndex);
+    if (done) {
+      results.push(done);
+      continue;
+    }
+    let result: OcrPageResult | null = null;
+    if (items.length > 1) {
+      try {
+        result = { ...await recognizeCanvas(canvas, settings), pageIndex };
+      } catch (error) {
+        checkFailure(error);
+      }
+    }
+    results.push(result);
+    onPageSettled?.(pageIndex);
+  }
+  return results;
 }
 
 export function releaseOcrResources(): void {

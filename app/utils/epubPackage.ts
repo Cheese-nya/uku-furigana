@@ -79,6 +79,8 @@ export interface EpubPackage {
   toc: EpubTocTarget[];
   renderSpineItem(spineIndex: number, styleOptions?: EpubRenderStyleOptions): Promise<RenderedSpineDocument>;
   findSpineIndexByPath(zipPath: string): number;
+  /** Revoke rendered documents' URLs while leaving the ZIP open for the next spine. */
+  releaseRenderedAssets(): void;
   dispose(): void;
 }
 
@@ -1242,9 +1244,7 @@ export async function openEpubPackage(
     };
   };
 
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
+  const releaseRenderedAssets = () => {
     for (const url of createdBlobUrls) {
       try {
         urlAdapter.revokeObjectURL(url);
@@ -1255,6 +1255,12 @@ export async function openEpubPackage(
     createdBlobUrls.clear();
     assetUrlCache.clear();
     cssUrlCache.clear();
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    releaseRenderedAssets();
   };
 
   return {
@@ -1271,6 +1277,7 @@ export async function openEpubPackage(
     toc,
     renderSpineItem,
     findSpineIndexByPath,
+    releaseRenderedAssets,
     dispose,
   };
 }

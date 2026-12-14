@@ -84,7 +84,7 @@ export function hasUncoveredLargeRasterImage(
   list: { fnArray: number[]; argsArray: unknown[][] },
   pageSize: { width: number; height: number },
   textCoverageBoxesPct: ReadonlyArray<{ xPct: number; yPct: number; widthPct: number; heightPct: number }> = [],
-  minAreaRatio = 0.08,
+  minAreaRatio = 0.25,
 ): boolean {
   if (!(pageSize.width > 0 && pageSize.height > 0)) return false;
   const pageArea = pageSize.width * pageSize.height;

@@ -282,5 +282,11 @@ test('openEpubPackage marks image-only spine documents and handles case/NFC zip 
   assert.equal(doc.plainTextLength, 0);
   assert.equal(doc.isImageOnly, true);
   assert.equal(doc.images.length, 1);
+  pkg.releaseRenderedAssets();
+  assert.ok(mock.revoked.has(doc.images[0].blobUrl));
+  const reopened = await pkg.renderSpineItem(0);
+  assert.notEqual(reopened.images[0].blobUrl, doc.images[0].blobUrl);
+  assert.ok(!mock.revoked.has(reopened.images[0].blobUrl));
   pkg.dispose();
+  assert.ok(mock.revoked.has(reopened.images[0].blobUrl));
 });

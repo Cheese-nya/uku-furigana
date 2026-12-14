@@ -67,6 +67,30 @@ test('OcrCacheStore IndexedDB single/batch round-trips, per-book isolation, over
   assert.equal((await store.loadBookOcrPage('book:2', 'pdf:page:1'))?.boxes[0].text, '別本の本文');
 });
 
+test('damage inside an OCR cache page cannot break other pages or legacy results', async () => {
+  const old = makePageResult('旧版の本文');
+  const rows = {
+    old,
+    blank: { ...old, boxes: [] },
+    brokenLine: { ...old, boxes: [null] },
+    brokenText: { ...old, boxes: [{ ...old.boxes[0], text: 42 }] },
+    brokenSize: { ...old, pageHeight: 0 },
+    brokenMark: { ...old, printedRubies: [null] },
+    brokenList: { ...old, printedRubies: {} },
+    brokenFigure: { ...old, figures: [{ x: 2 }] },
+  };
+  const store = new OcrCacheStore({
+    desktop: true,
+    fetch: async url => {
+      const key = new URL(url, 'https://example.invalid').searchParams.get('pageKey');
+      return Response.json(key ? { pageResult: rows[key] } : { pages: rows });
+    },
+  });
+  assert.deepEqual(await store.loadBookOcrPages('book'), { old, blank: rows.blank });
+  assert.equal(await store.loadBookOcrPage('book', 'brokenLine'), null);
+  assert.equal(await store.loadBookOcrPage('book', 'brokenList'), null);
+});
+
 test('OcrCacheStore routes Desktop HTTP endpoints with query-encoded pageKeys', async () => {
   const calls = [];
   const books = new Map();

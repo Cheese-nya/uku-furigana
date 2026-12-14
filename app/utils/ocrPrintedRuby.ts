@@ -217,15 +217,17 @@ export function associatePrintedRubies(
 
     const { m } = best;
     const em = m.inlineSize / Math.max(1, m.cells.length);
-    const overhang = (0.35 * em) / m.inlineSize;
+    const rubySpan = best.inlineEnd - best.inlineStart;
     let firstKanji = -1;
     let lastKanji = -1;
     const coveredIndices: number[] = [];
     for (let idx = 0; idx < m.cells.length; idx += 1) {
       const cell = m.cells[idx];
-      const cellOverlap = Math.min(cell.end, best.inlineEnd + overhang) - Math.max(cell.start, best.inlineStart - overhang);
+      // Expanding the mark at both ends can suppress adjacent, completely unprinted kanji.
+      // A short reading may itself be narrower than a third of the base character.
+      const cellOverlap = Math.min(cell.end, best.inlineEnd) - Math.max(cell.start, best.inlineStart);
       const cellSpan = Math.max(1e-4, cell.end - cell.start);
-      if (cellOverlap >= cellSpan * 0.28 && KANJI_CHAR_RE.test(m.glyphs[idx] ?? '')) {
+      if (cellOverlap >= Math.min(cellSpan * 0.35, rubySpan * 0.65) && KANJI_CHAR_RE.test(m.glyphs[idx] ?? '')) {
         if (firstKanji === -1) firstKanji = idx;
         lastKanji = idx;
         coveredIndices.push(idx);

@@ -7,6 +7,44 @@ const { measureOcrInk } = loadTypescript('../app/utils/ocrInkMask.ts');
 
 const measure = (reading, _vertical, fontSize) => reading.length * fontSize;
 
+test('a page edge constrains the whole cluster before reducing readable ruby size', () => {
+  for (const vertical of [true, false]) {
+    const box = { x: vertical ? 60 : 0, y: vertical ? 0 : 60, width: vertical ? 26 : 40, height: vertical ? 40 : 26,
+      vertical, text: '山川', confidence: 0.96, role: 'main' };
+    const geom = { angle: 0, cells: [0, 1].map(i => ({
+      start: i / 2, end: (i + 1) / 2, near: 0, far: 1, reliable: true,
+    })) };
+    const words = ['やま', 'かわ'].map((reading, i) => ({
+      line: 0, key: reading, reading, begin: i, end: i + 1, fontSize: 24,
+    }));
+    const { placements } = layoutOcrReadings([box], [geom], words, 150, 150, 1, 1, measure);
+    const left = placements.get('やま');
+    const right = placements.get('かわ');
+    assert.equal(left.fontSize, 12);
+    assert.equal(right.fontSize, 12);
+    assert.equal(left.inlineScale, 1);
+    assert.equal(right.inlineScale, 1);
+    assert.ok(left.centre * 40 >= 12);
+    assert.ok((right.centre - left.centre) * 40 >= 25.5 - 1e-6);
+  }
+});
+
+test('a blocked word measures each font only once across all collision retries', () => {
+  const box = { x: 60, y: 80, width: 80, height: 32, text: '図書館', vertical: false, confidence: 0.95, role: 'main' };
+  const geom = { angle: 0, cells: [0, 1, 2].map(i => ({
+    start: i / 3, end: (i + 1) / 3, near: 0, far: 1, reliable: true,
+  })) };
+  const sizes = [];
+  const { unplacedKeys } = layoutOcrReadings([box], [geom], [
+    { key: 'word', line: 0, begin: 0, end: 3, reading: 'としょかん', fontSize: 30 },
+  ], 240, 180, 1, 1, (text, vertical, font) => {
+    sizes.push(font);
+    return measure(text, vertical, font);
+  }, { figures: [{ x: 0, y: 20, width: 220, height: 60 }] });
+  assert.ok(unplacedKeys.has('word'));
+  assert.equal(sizes.length, new Set(sizes).size);
+});
+
 test('layoutOcrReadings interpolates unreliable middle cells and places adjacent crowded ruby via PAV staggering without overlap', () => {
   const boxes = [
     { x: 100, y: 200, width: 300, height: 24, text: '一二三四五六', confidence: 0.95, role: 'main', vertical: false },
@@ -88,4 +126,21 @@ test('layoutOcrReadings detects printed-ink and static obstacle collisions and r
   );
   assert.equal(placements.has('blocked-word'), false);
   assert.equal(unplacedKeys.has('blocked-word'), true);
+});
+
+test('a thin stroke missed by the glyph profile can still clear the original line boundary', () => {
+  for (const vertical of [false, true]) {
+    const box = { x: 40, y: 40, width: 40, height: 40, text: '窓', vertical, confidence: 0.95, role: 'main',
+      lineGeometry: { angle: 0, cells: [{ start: 0, end: 1, near: 0.18, far: 0.82, reliable: true }] } };
+    const data = new Uint8ClampedArray(120 * 120 * 4).fill(255);
+    for (let i = 42; i < 78; i++) {
+      const p = vertical ? i * 120 + 78 : 41 * 120 + i;
+      data.fill(0, p * 4, p * 4 + 3);
+    }
+    const { placements } = layoutOcrReadings([box], [box.lineGeometry], [
+      { key: 'window', line: 0, begin: 0, end: 1, reading: 'まど', fontSize: 32 },
+    ], 120, 120, 1, 1, measure, { inkMask: measureOcrInk({ data, width: 120, height: 120 }) });
+    assert.equal(placements.get('window')?.fontSize, 16);
+    assert.ok(placements.get('window').gap >= 0.99);
+  }
 });

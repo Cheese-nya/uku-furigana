@@ -1414,3 +1414,204 @@ test('importPdf replaces invisible-transcript pages via OCR and keeps hybridOcrP
   assert.equal(book.text.includes('上段の印刷テキスト'), true);
   assert.ok(Array.isArray(book.ocrPages) && book.ocrPages.length === 2);
 });
+
+test('importPdf Pass 2 probes totals upfront so hybrid OCR never pins at 100%, diverts full-invisible-transcript scans, and skips small <25% images', async () => {
+  const ops = {
+    save: 1,
+    restore: 2,
+    transform: 3,
+    setTextRenderingMode: 4,
+    showText: 5,
+    paintImageXObject: 6,
+  };
+  const smallImg = { width: 200, height: 240, kind: 1, data: new Uint8Array([1, 2]) }; // 10% of 600x800 -> <25%, skip OCR
+  const bigImg = { width: 580, height: 780, kind: 1, data: new Uint8Array([3, 4]) };
+
+  const progressLog = [];
+  const hybridProgressLoader = {
+    numPages: 3,
+    getPage(n) {
+      return {
+        getViewport: () => ({ width: 600, height: 800 }),
+        getTextContent: () => ({
+          items: n === 3
+            ? [makeItem('三頁目の通常テキストに小さな插絵があります。', { y: 740 })]
+            : [makeItem(`第${n}頁の透明テキストは長めの埋め込み文字です。`, { y: 740 })],
+        }),
+        getOperatorList: async () => n <= 2
+          ? {
+              // Mixed PDF: page 1 & 2 are invisible transcripts (1+1 != whole book if page 3 is normal -> actually 2/3 >= 0.6 -> routes to ocrScannedPdf!)
+              // Wait: keep page 1 & 3 normal? Let's test 1 invisible (p1), 1 uncovered (p2), 1 normal small img (p3)!
+              fnArray: n === 1
+                ? [ops.save, ops.transform, ops.paintImageXObject, ops.restore, ops.setTextRenderingMode, ops.showText]
+                : [ops.save, ops.transform, ops.paintImageXObject, ops.restore],
+              argsArray: n === 1
+                ? [[], [[580, 0, 0, 780, 10, 10]], ['ImBig'], [], [3], ['x']]
+                : [[], [[400, 0, 0, 300, 100, 100]], ['ImMedium'], []],
+            }
+          : {
+              fnArray: [ops.save, ops.transform, ops.paintImageXObject, ops.restore],
+              argsArray: [[], [[200, 0, 0, 240, 200, 300]], ['ImSmall'], []],
+            },
+        objs: {
+          get: name => (name === 'ImSmall' ? smallImg : bigImg),
+        },
+      };
+    },
+    getMetadata: () => ({ info: { Title: 'Hybrid Progress Check' } }),
+    getOutline: () => null,
+    getPageIndex: () => 0,
+    getDestination: () => null,
+  };
+
+  await importPdf(new ArrayBuffer(8), 'hybrid-progress.pdf', hybridProgressLoader, {
+    ocr: 'auto',
+    ops,
+    encodeImage: async () => ({ mime: 'image/jpeg', data: new Uint8Array([9]) }),
+    onProgress: p => {
+      if (p.stage === 'ocr') progressLog.push(`${p.current}/${p.total}`);
+    },
+    recognizePage: async ({ pageIndex }) => ({
+      pageIndex,
+      pageWidth: 600,
+      pageHeight: 800,
+      engineUsed: 'ndlocr-lite',
+      elapsedMs: 5,
+      warnings: [],
+      boxes: [{ x: 110, y: 500, width: 320, height: 26, text: `第${pageIndex + 1}頁の認識結果です。`, confidence: 0.95, role: 'main', vertical: false }],
+    }),
+  });
+
+  // Page 1 (invisible) + Page 2 (uncovered) = 2 OCR targets; Page 3 (10% image) skipped.
+  assert.deepEqual(progressLog, ['0/2', '1/2', '2/2']);
+
+  // Full invisible-transcript scanned PDF (all 3 pages invisible text) routes through ocrScannedPdf with 1/3, 2/3, 3/3 progress
+  const fullInvisibleProgress = [];
+  const fullInvisibleLoader = {
+    numPages: 3,
+    getPage(n) {
+      return {
+        getViewport: () => ({ width: 600, height: 800 }),
+        getTextContent: () => ({
+          items: [makeItem(`全頁透明文字レイヤ第${n}頁の文章が十分長く入っています。`, { y: 740 })],
+        }),
+        getOperatorList: async () => ({
+          fnArray: [ops.save, ops.transform, ops.paintImageXObject, ops.restore, ops.setTextRenderingMode, ops.showText],
+          argsArray: [[], [[580, 0, 0, 780, 10, 10]], ['ImBig'], [], [3], ['x']],
+        }),
+        objs: { get: () => bigImg },
+      };
+    },
+    getMetadata: () => ({ info: { Title: 'Full Invisible Scan' } }),
+    getOutline: () => null,
+    getPageIndex: () => 0,
+    getDestination: () => null,
+  };
+
+  const fullBook = await importPdf(new ArrayBuffer(8), 'full-invisible.pdf', fullInvisibleLoader, {
+    ocr: 'auto',
+    ops,
+    onProgress: p => {
+      if (p.stage === 'ocr') fullInvisibleProgress.push(`${p.current}/${p.total}`);
+    },
+    recognizePage: async ({ pageIndex }) => ({
+      pageIndex,
+      pageWidth: 600,
+      pageHeight: 800,
+      engineUsed: 'ndlocr-lite',
+      elapsedMs: 5,
+      warnings: [],
+      boxes: [{ x: 60, y: 120, width: 480, height: 28, text: `本文第${pageIndex + 1}頁です。`, confidence: 0.95, role: 'main', vertical: false }],
+    }),
+  });
+
+  assert.deepEqual(fullInvisibleProgress, ['1/3', '2/3', '3/3']);
+  assert.equal(fullBook.text.includes('全頁透明文字レイヤ'), false);
+  assert.equal(fullBook.ocrPages?.length, 3);
+});
+
+test('a failed PDF image probe still lets the illustration extractor retry', async () => {
+  let attempts = 0;
+  const loader = {
+    numPages: 2,
+    getPage: n => ({
+      getViewport: () => ({ width: 600, height: 800 }),
+      getTextContent: () => ({ items: [makeItem('本文と挿絵を含む文章が記載されているページです。')] }),
+      getOperatorList: async () => {
+        if (n === 1) return { fnArray: [], argsArray: [] };
+        if (++attempts === 1) throw new Error('transient PDF error');
+        return { fnArray: [1], argsArray: [[{ width: 350, height: 400, data: new Uint8Array([8]) }]] };
+      },
+    }),
+    getMetadata: () => ({ info: {} }), getOutline: () => null,
+  };
+  const book = await importPdf(new ArrayBuffer(8), 'retry.pdf', loader, {
+    ops: { paintInlineImageXObject: 1 },
+    encodeImage: async () => ({ mime: 'image/jpeg', data: new Uint8Array([9]) }),
+    recognizePage: async () => assert.fail('native text needs no OCR'),
+  });
+  assert.equal(attempts, 2);
+  assert.equal(book.images.length, 1);
+});
+
+test('short selectable PDF text is retained when the page is confirmed image-free', async () => {
+  const native = '文字レイヤの本文を正確に残す。';
+  const loader = {
+    numPages: 1,
+    getPage: () => ({
+      getViewport: () => ({ width: 600, height: 800 }),
+      getTextContent: () => ({ items: [makeItem(native)] }),
+      getOperatorList: () => ({ fnArray: [], argsArray: [] }),
+    }),
+    getMetadata: () => ({ info: {} }), getOutline: () => null,
+  };
+  const book = await importPdf(new ArrayBuffer(8), 'short.pdf', loader, {
+    ops: { paintImageXObject: 1 },
+    recognizePage: async () => assert.fail('native text needs no OCR'),
+  });
+  assert.equal(book.text, native);
+  assert.equal(book.ocrPages, undefined);
+});
+
+test('hybrid PDFs keep real text even when most pages are scans and page one supplies the cover', async () => {
+  const ops = { paintImageXObject: 1, setTextRenderingMode: 2, showText: 3 };
+  const native = '文字レイヤの本文を正確に残す。';
+  for (const modes of [['hidden', 'hidden', 'text'], ['text', 'hidden', 'hidden'], ['scan', 'text', 'scan']]) {
+    const calls = [];
+    const probes = modes.map(() => 0);
+    const loader = {
+      numPages: modes.length,
+      getPage(n) {
+        const mode = modes[n - 1];
+        return {
+          getViewport: () => ({ width: 600, height: 800 }),
+          getTextContent: () => ({ items: mode === 'scan' ? [] : [makeItem(mode === 'text' ? native : 'この透明な古い文字レイヤは認識し直してください。')] }),
+          getOperatorList: () => {
+            probes[n - 1]++;
+            if (mode === 'text') return { fnArray: [3], argsArray: [['text']] };
+            if (mode === 'scan') return { fnArray: [1], argsArray: [['scan']] };
+            return { fnArray: [1, 2, 3], argsArray: [['scan'], [3], ['hidden']] };
+          },
+        };
+      },
+      getMetadata: () => ({ info: {} }), getOutline: () => null,
+    };
+    const book = await importPdf(new ArrayBuffer(8), 'mixed.pdf', loader, {
+      ops,
+      renderCover: async () => ({ mime: 'image/jpeg', data: new Uint8Array([42]) }),
+      recognizePage: async ({ pageIndex }) => {
+        calls.push(pageIndex);
+        return {
+          pageWidth: 600, pageHeight: 800, engineUsed: 'ndlocr-lite', elapsedMs: 5, warnings: [],
+          boxes: [{ x: 60, y: 120, width: 480, height: 28, text: '画像の本文第' + (pageIndex + 1) + '頁です。', confidence: 0.96, role: 'main', vertical: false }],
+        };
+      },
+    });
+    assert.deepEqual(calls, modes.flatMap((m, i) => m === 'text' ? [] : [i]), modes.join(','));
+    assert.deepEqual(book.text.split('\n'), modes.map((m, i) => m === 'text' ? native : '画像の本文第' + (i + 1) + '頁です。'));
+    assert.deepEqual(book.pageStarts, [0, 1, 2]);
+    assert.deepEqual(book.ocrPages.map(p => p.pageKey), calls.map(i => 'pdf:page:' + (i + 1)));
+    assert.equal(probes[modes.indexOf('text')], 1, 'native text with no images needs only one operator-list scan');
+    assert.equal(book.cover.mime, 'image/jpeg');
+  }
+});

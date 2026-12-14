@@ -842,21 +842,22 @@ class E2ESession:
             "() => document.querySelectorAll('section ruby').length > 0 || (document.querySelector('section iframe')?.contentDocument?.querySelectorAll('ruby').length || 0) > 0",
             timeout=timeout_ms,
         )
-        ocr_words = self.page.locator('[data-testid="original-ocr-overlay"] .uku-ocr-token').filter(has=self.page.locator("ruby"))
-        if ocr_words.count() > 0:
-            # Tap a printed word at its on-page position, as the reader does.
-            hit = ocr_words.evaluate_all("""words => {
-                for (const el of words) {
-                    const rect = el.getBoundingClientRect();
-                    if (!rect.width || !rect.height) continue;
-                    const x = rect.left + rect.width / 2;
-                    const y = rect.top + rect.height / 2;
-                    if (el.contains(document.elementFromPoint(x, y))) return { x, y };
+        if self.page.locator('[data-testid="original-ocr-overlay"] .uku-ocr-reading').count():
+            # The reading sits outside the printed line and ignores pointer events.
+            # Project its centre onto the actual word and wait for any reader controls to clear.
+            hit = self.page.wait_for_function("""() => {
+                for (const ruby of document.querySelectorAll('[data-testid="original-ocr-overlay"] .uku-ocr-reading')) {
+                    const line = ruby.closest('.uku-ocr-box');
+                    const body = line?.getBoundingClientRect();
+                    const mark = ruby.getBoundingClientRect();
+                    if (!body?.width || !body.height || !mark.width || !mark.height) continue;
+                    const vertical = line.dataset.vertical === 'true';
+                    const x = vertical ? body.left + body.width / 2 : mark.left + mark.width / 2;
+                    const y = vertical ? mark.top + mark.height / 2 : body.top + body.height / 2;
+                    if (line.contains(document.elementFromPoint(x, y))) return { x, y };
                 }
                 return null;
-            }""")
-            if hit is None:
-                raise AssertionError("No printed OCR word is reachable in the current viewport")
+            }""", timeout=timeout_ms).json_value()
             self.page.mouse.click(hit["x"], hit["y"])
             return
         sec_ruby = self.page.locator("section ruby")

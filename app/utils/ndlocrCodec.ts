@@ -344,10 +344,26 @@ export function parseDeimOutput(
 
 export const NDLOCR_RECOGNITION_VERSION = 'ndlocr-v2-ruby-1';
 
-/** PARSeq reads one line. A layout block already localized as lines is not another line. */
+/** DEIM can give one rectangle several line labels. Crop and recognize it just once. */
 export function recognitionRegions(detections: DeimDetection[]): DeimDetection[] {
-  const lines = detections.filter(det => det.className.startsWith('line_'));
-  return detections.filter(region => {
+  const unique: DeimDetection[] = [];
+  const lineSlots = new Map<string, number>();
+  for (const det of detections) {
+    // Keep semantic obstacles and optional ads separate even when the same box also has a body label.
+    if (det.className.startsWith('line_') && det.role !== 'ad') {
+      const key = det.box.join(',');
+      const slot = lineSlots.get(key);
+      if (slot !== undefined) {
+        if (det.confidence > unique[slot].confidence) unique[slot] = det;
+        continue;
+      }
+      lineSlots.set(key, unique.length);
+    }
+    unique.push(det);
+  }
+  // PARSeq reads one line. A layout block already localized as lines is not another line.
+  const lines = Array.from(lineSlots.values(), slot => unique[slot]);
+  return unique.filter(region => {
     if (region.className !== 'text_block') return true;
     const [x1, y1, x2, y2] = region.box;
     let contained = 0;
@@ -382,6 +398,11 @@ export interface LineCropRgba {
   box: [number, number, number, number];
 }
 
+/** Use the same reading axis for recognition, glyph measurement and the reader overlay. */
+export function isVerticalOcrCrop(width: number, height: number, pageVertical?: boolean): boolean {
+  return height > width * (pageVertical === false ? 1.5 : 0.85);
+}
+
 function resolveCropBounds(
   imgW: number,
   imgH: number,
@@ -399,11 +420,7 @@ function resolveCropBounds(
     const thickness = Math.min(rawW, rawH);
     const padAlong = Math.max(1, Math.round(thickness * 0.08));
     const padPerp = Math.max(1, Math.round(thickness * 0.03));
-    const isVerticalAxis = options.pageVertical === false
-      ? rawH > rawW * 1.5
-      : options.pageVertical === true
-        ? rawH > rawW * 0.85
-        : rawH > rawW;
+    const isVerticalAxis = isVerticalOcrCrop(rawW, rawH, options.pageVertical);
     const padX = isVerticalAxis ? padPerp : padAlong;
     const padY = isVerticalAxis ? padAlong : padPerp;
     x1 = Math.max(0, x1 - padX);
@@ -422,11 +439,13 @@ function resolveCropBounds(
 export function detectDeimPageVertical(detections: readonly DeimDetection[]): boolean {
   let verticalVotes = 0;
   let horizontalVotes = 0;
+  let fallbackVotes = 0;
   for (const det of detections) {
-    if (!isRecognizableRole(det.role)) continue;
+    if (!isRecognizableRole(det.role) || det.role === 'ruby' || det.role === 'ad') continue;
     const w = det.box[2] - det.box[0];
     const h = det.box[3] - det.box[1];
     if (w <= 0 || h <= 0) continue;
+    fallbackVotes += det.vertical ? 1 : -1;
     if (h > w * 1.35) {
       verticalVotes += 1;
     } else if (w > h * 1.35) {
@@ -434,14 +453,7 @@ export function detectDeimPageVertical(detections: readonly DeimDetection[]): bo
     }
   }
   if (verticalVotes === 0 && horizontalVotes === 0) {
-    let fallbackVertical = 0;
-    let fallbackHorizontal = 0;
-    for (const det of detections) {
-      if (!isRecognizableRole(det.role)) continue;
-      if (det.vertical) fallbackVertical += 1;
-      else fallbackHorizontal += 1;
-    }
-    return fallbackVertical >= fallbackHorizontal;
+    return fallbackVotes >= 0;
   }
   return verticalVotes >= horizontalVotes;
 }
@@ -496,9 +508,7 @@ export function prepareParseqInput(
   const [x1, y1, x2, y2] = resolveCropBounds(imgW, imgH, box, options);
   const cropW = x2 - x1;
   const cropH = y2 - y1;
-  const rotated = options.pageVertical === false
-    ? cropH > cropW * 1.5
-    : cropH > cropW * 0.85;
+  const rotated = isVerticalOcrCrop(cropW, cropH, options.pageVertical);
 
   const srcW = rotated ? cropH : cropW;
   const srcH = rotated ? cropW : cropH;
@@ -657,6 +667,77 @@ export function decodeParseqLogits(
     rawLength: chars.length,
     confidence: stepCount > 0 ? confidenceSum / stepCount : 1,
   };
+}
+
+/**
+ * A missed full-width punctuation cell shifts every subsequent reading. Only request a
+ * second recognition when one extra cell puts the boundaries in substantially clearer
+ * gaps and contains a single small, non-empty mark. Never infer text from ink alone.
+ */
+export function findMissingVerticalMark({ rgba, width, height }: LineCropRgba, text: string): number | null {
+  if (!/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々ー]+[。！？]?$/u.test(text)) return null;
+  const count = Array.from(text).length;
+  const pitch = height / (count + 1);
+  if (count < 8 || count >= 25 || width < 12 || pitch < width * 0.75 || pitch > width * 1.6) return null;
+
+  // Sample a fixed number of pixels per row so checking an ordinary line stays inexpensive.
+  const ink = (fraction: number) => {
+    const row = Math.floor(fraction * height) * width;
+    let dark = 0;
+    for (let i = 0; i < 16; i++) {
+      const p = (row + Math.floor((i + 0.5) * width / 16)) * 4;
+      if (rgba[p + 3] > 128 && rgba[p] + 2 * rgba[p + 1] + rgba[p + 2] < 560) dark++;
+    }
+    return dark / 16;
+  };
+  const boundaryInk = (n: number, offset: number) => {
+    let total = 0;
+    for (let i = 1; i < n; i++) total += ink((i + offset - 0.03) / n) + ink((i + offset + 0.03) / n);
+    return total / (2 * (n - 1));
+  };
+  // Account for asymmetric crop padding by moving the whole grid, never individual boundaries.
+  const centre = boundaryInk(count, 0);
+  if (centre < 0.12) return null;
+  const original = Math.min(centre, boundaryInk(count, -0.06), boundaryInk(count, 0.06));
+  if (original < 0.12) return null;
+  let offset = 0;
+  let best = boundaryInk(count + 1, 0);
+  for (const shift of [-0.06, 0.06]) {
+    const score = boundaryInk(count + 1, shift);
+    if (score < best) {
+      best = score;
+      offset = shift;
+    }
+  }
+  if (best > Math.min(0.085, original * 0.5)) return null;
+  let candidate: number | null = null;
+  for (let i = 1; i < count; i++) {
+    let rows = 0;
+    let density = 0;
+    for (let j = 0; j < 16; j++) {
+      const coverage = ink((i + offset + (j + 0.5) / 16) / (count + 1));
+      if (coverage > 0) rows++;
+      density += coverage;
+    }
+    if (rows >= 2 && rows <= 6 && density / 16 <= 0.06) {
+      if (candidate !== null) return null;
+      candidate = i;
+    }
+  }
+  return candidate;
+}
+
+type ParseqReading = ReturnType<typeof decodeParseqLogits>;
+
+export function verifyVerticalMark(first: ParseqReading, second: ParseqReading, position: number): ParseqReading {
+  if (!(second.confidence >= 0.9)) return first;
+  const chars = Array.from(second.text);
+  const mark = chars[position];
+  if (mark !== '、' && mark !== '。' && mark !== ',') return first;
+  chars.splice(position, 1);
+  if (chars.join('') !== first.text) return first;
+  // Within an all-Japanese vertical line PARSeq can encode the same comma as ASCII.
+  return mark === ',' ? { ...second, text: second.text.replace(',', '、') } : second;
 }
 
 /** Whether a DEIM detection class represents text that should be recognized by PARSeq. */

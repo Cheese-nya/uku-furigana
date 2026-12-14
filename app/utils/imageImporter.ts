@@ -1,8 +1,8 @@
 import type { ImportOptions, ImportWarning, ImportedBook, ImportedBookImage } from './bookAssets';
 import { cleanScriptTitle } from './docxImporter';
-import { ImportError, throwIfAborted, toImportError } from './importErrors';
+import { ImportError, isAbortError, throwIfAborted, toImportError } from './importErrors';
 import { reconstructOcrDocument, type OcrEmbeddedImage } from './ocrLayout';
-import { recognizeCanvas, recognizePagesWithService } from './ocrService';
+import { recognizeCanvas, recognizeImportBatch } from './ocrService';
 import { loadOcrSettings } from './ocrSettings';
 import type { OcrEngineUsed, OcrFigureBox, OcrPageResult } from './ocrTypes';
 
@@ -487,62 +487,28 @@ export async function importImagesAsBook(
 
         if (chunkEntries.length === 0) continue;
 
-        const chunkBaseCompleted = completedPages;
-        let chunkResults: Array<OcrPageResult | null> | null = null;
-        try {
-          const batchResults = await recognizePagesWithService(
-            chunkEntries.map(entry => ({ pageIndex: entry.pageIndex, canvas: entry.canvas })),
-            {
-              signal: options.signal,
-              filterRuby: settings.filterRuby,
-              chunkSize: OCR_BATCH_CHUNK_SIZE,
-              onPageDone: () => {
-                completedPages += 1;
-                options.onProgress?.({ stage: 'ocr', current: completedPages, total: ordered.length });
-              },
-            },
-          );
-          chunkResults = batchResults;
-        } catch (error) {
-          if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
-            throw error;
-          }
-          if (ordered.length === 1) {
-            throw toImportError(error);
-          }
-          // Fallback to per-page recognition so one failing image doesn't lose the whole chunk.
-          completedPages = chunkBaseCompleted;
-          chunkResults = [];
-          for (const entry of chunkEntries) {
-            throwIfAborted(options.signal);
-            try {
-              const singleRes = await recognizeCanvas(entry.canvas, {
-                signal: options.signal,
-                filterRuby: settings.filterRuby,
-              });
-              chunkResults.push(singleRes);
-            } catch (singleErr) {
-              if (options.signal?.aborted || (singleErr instanceof Error && singleErr.name === 'AbortError')) {
-                throw singleErr;
-              }
-              failedPages += 1;
-              pages[entry.pageIndex] = emptyOcrPageResult(entry.pageIndex);
-              chunkResults.push(null);
-            } finally {
-              completedPages += 1;
-              options.onProgress?.({
-                stage: 'ocr',
-                current: Math.min(ordered.length, completedPages),
-                total: ordered.length,
-              });
-            }
-          }
-        }
+        const chunkResults = await recognizeImportBatch(chunkEntries, {
+          signal: options.signal,
+          filterRuby: settings.filterRuby,
+          chunkSize: OCR_BATCH_CHUNK_SIZE,
+          requireSuccess: ordered.length === 1,
+          onPageSettled: () => {
+            completedPages += 1;
+            options.onProgress?.({ stage: 'ocr', current: completedPages, total: ordered.length });
+          },
+        }).catch(error => {
+          throwIfAborted(options.signal);
+          if (isAbortError(error)) throw error;
+          throw toImportError(error);
+        });
 
-        for (let idx = 0; idx < chunkEntries.length; idx += 1) {
-          const entry = chunkEntries[idx];
+        for (const [idx, entry] of chunkEntries.entries()) {
           const res = chunkResults[idx];
-          if (!res) continue;
+          if (!res) {
+            failedPages += 1;
+            pages[entry.pageIndex] = emptyOcrPageResult(entry.pageIndex);
+            continue;
+          }
           const pageRes: OcrPageResult = { ...res, pageIndex: entry.pageIndex };
           pages[entry.pageIndex] = pageRes;
           await extractOcrPageIllustrations(

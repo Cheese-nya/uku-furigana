@@ -979,6 +979,10 @@ class TestTier2Boundaries(BaseE2ETestCase):
         self.assertIn("図書館", base_text)
         self.assertNotIn("わがはい", base_text)
         self.assertNotIn("としょかん", base_text)
+        readings = page.locator('[data-testid="original-ocr-overlay"] ruby rt').all_text_contents()
+        self.assertNotIn("わがはい", readings)
+        self.assertNotIn("としょかん", readings)
+        self.assertIn("ねこ", readings)
         cached = sess.inspect_idb_store("uku-ocr-cache", "pages")
         self.assertGreater(len(cached), 0)
         boxes = cached[0]["pageResult"]["boxes"]

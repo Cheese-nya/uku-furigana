@@ -37,15 +37,22 @@ function isSafePageKey(pageKey: unknown): pageKey is string {
   return typeof pageKey === 'string' && pageKey.length > 0 && !FORBIDDEN_KEYS.has(pageKey);
 }
 
+function isOcrRect(box: { x: number; y: number; width: number; height: number }): boolean {
+  return Boolean(box) && Number.isFinite(box.x) && Number.isFinite(box.y) &&
+    Number.isFinite(box.width) && box.width > 0 && Number.isFinite(box.height) && box.height > 0;
+}
+
 export function isValidOcrPageResult(value: unknown): value is OcrPageResult {
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Partial<OcrPageResult>;
   return (
     typeof candidate.pageWidth === 'number' &&
-    Number.isFinite(candidate.pageWidth) &&
+    Number.isFinite(candidate.pageWidth) && candidate.pageWidth > 0 &&
     typeof candidate.pageHeight === 'number' &&
-    Number.isFinite(candidate.pageHeight) &&
-    Array.isArray(candidate.boxes)
+    Number.isFinite(candidate.pageHeight) && candidate.pageHeight > 0 &&
+    Array.isArray(candidate.boxes) && candidate.boxes.every(box => isOcrRect(box) && typeof box.text === 'string') &&
+    (candidate.printedRubies === undefined || (Array.isArray(candidate.printedRubies) && candidate.printedRubies.every(isOcrRect))) &&
+    (candidate.figures === undefined || (Array.isArray(candidate.figures) && candidate.figures.every(isOcrRect)))
   );
 }
 

@@ -77,3 +77,20 @@ test('associatePrintedRubies marks ambiguous ruby between equally close columns 
   assert.equal(res.coveredKanjiByLine[1].size, 0);
   assert.equal(res.obstacleBoxes.length, 1);
 });
+
+test('a printed reading aligned to one glyph never suppresses its unannotated neighbours', () => {
+  for (const vertical of [true, false]) {
+    const { box, geom } = makeVerticalColumn(100, 100, 40, 120, '山川海');
+    if (!vertical) Object.assign(box, { width: 120, height: 40, vertical });
+    for (const [offset, length] of [[40, 40], [39, 42], [56, 8]]) {
+      const mark = {
+        ...(vertical ? { x: 141, y: 100 + offset, width: 12, height: length }
+          : { x: 100 + offset, y: 86, width: length, height: 12 }),
+        vertical, confidence: 0.95, kind: 'ruby', source: 'deim',
+      };
+      const result = associatePrintedRubies([box], [geom], [mark]);
+      assert.deepEqual([...result.coveredKanjiByLine[0]], [1]);
+      assert.equal(result.obstacleBoxes.length, 1);
+    }
+  }
+});

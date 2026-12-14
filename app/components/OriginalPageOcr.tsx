@@ -8,11 +8,10 @@ import type { RubyType, ScriptLine } from '../utils/furigana';
 import type { Translations } from '../utils/i18n';
 import { projectOcrReadingsWithHints, ocrAnnotationParagraphs, type ProjectedOcrWord } from '../utils/ocrAnnotation';
 import { loadBookOcrPage, saveBookOcrPage } from '../utils/ocrCacheStore';
-import { lineGeometryFor, OCR_GLYPH_LAYOUT_VERSION } from '../utils/ocrGlyphLayout';
+import { collectPrintedRubies, lineGeometryFor, OCR_GLYPH_LAYOUT_VERSION } from '../utils/ocrGlyphLayout';
 import {
   deduplicateOcrLines,
   detectPageWritingMode,
-  extractGeometricRubyBoxes,
   filterRubyBoxes,
   orderReadingBoxes,
 } from '../utils/ocrLayout';
@@ -20,7 +19,7 @@ import { glyphOffsetAt, layoutOcrReadings, ocrLookupContext, type OcrRubyWord } 
 import { associatePrintedRubies } from '../utils/ocrPrintedRuby';
 import { attachOcrGlyphLayout, recognizeCanvas, refineReaderOcrLayout } from '../utils/ocrService';
 import { loadOcrSettings, watchOcrSettings } from '../utils/ocrSettings';
-import type { OcrPageResult, OcrPrintedRubyBox, OcrRawBox } from '../utils/ocrTypes';
+import type { OcrPageResult, OcrRawBox } from '../utils/ocrTypes';
 import { getPrecisionModelStatus } from '../utils/precisionModelClient';
 import { PRECISION_LAYOUT_VERSION } from '../utils/precisionModelSpec';
 import type { ReaderTools } from '../utils/readingTools';
@@ -73,23 +72,10 @@ function pageBoxes(result: OcrPageResult, filterRuby: boolean) {
     box.height > 0,
   );
   const vertical = detectPageWritingMode(valid);
-  return orderReadingBoxes(deduplicateOcrLines(filterRubyBoxes(valid, vertical, filterRuby)), vertical);
-}
-
-function collectPrintedRubies(result: OcrPageResult): OcrPrintedRubyBox[] {
-  const base = result.printedRubies ? [...result.printedRubies] : [];
-  const vertical = detectPageWritingMode(result.boxes);
-  for (const cand of extractGeometricRubyBoxes(result.boxes, vertical)) {
-    const dup = base.some(item => {
-      const ix = Math.max(0, Math.min(item.x + item.width, cand.x + cand.width) - Math.max(item.x, cand.x));
-      const iy = Math.max(0, Math.min(item.y + item.height, cand.y + cand.height) - Math.max(item.y, cand.y));
-      const inter = ix * iy;
-      const union = item.width * item.height + cand.width * cand.height - inter;
-      return union > 0 && inter / union >= 0.4;
-    });
-    if (!dup) base.push(cand);
-  }
-  return base;
+  return orderReadingBoxes(deduplicateOcrLines(filterRubyBoxes(valid, vertical, filterRuby)), vertical, {
+    width: result.pageWidth,
+    height: result.pageHeight,
+  });
 }
 
 function OcrPrecisionTask({ source, result, onResult }: {
@@ -270,7 +256,20 @@ export function OcrTextLayer({
   const scaleX = layerSize.width / result.pageWidth;
   const scaleY = layerSize.height / result.pageHeight;
 
-  const { fontSizes, textWidths, wordsByLine, lookupHintsByLine, placements, unplacedKeys } = useMemo(() => {
+  // Attribution and paragraph projection use scan coordinates and do not change on zoom.
+  const printed = useMemo(() => filterRuby ? collectPrintedRubies(result) : [], [filterRuby, result]);
+  const { coveredKanjiByLine, obstacleBoxes } = useMemo(
+    () => associatePrintedRubies(boxes, geometries, printed, result.figures),
+    [boxes, geometries, printed, result.figures],
+  );
+  const projected = useMemo(
+    () => projectOcrReadingsWithHints(
+      paragraphs, lines ?? [], boxes.length, rubyType, filterRuby ? coveredKanjiByLine : undefined,
+    ),
+    [paragraphs, lines, boxes.length, rubyType, filterRuby, coveredKanjiByLine],
+  );
+  const { lookupHintsByLine } = projected;
+  const { fontSizes, textWidths, wordsByLine, placements, unplacedKeys } = useMemo(() => {
     const context = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
     const measure = (text: string, vertical: boolean, font: number, ruby: boolean) => {
       const estimate = Array.from(text).length * font;
@@ -287,20 +286,6 @@ export function OcrTextLayer({
     );
     const textWidths = boxes.map((box, i) => measure(box.text.trim(), box.vertical, Math.max(1, fontSizes[i]), false));
 
-    const printed = filterRuby ? collectPrintedRubies(result) : [];
-    const { coveredKanjiByLine, obstacleBoxes } = associatePrintedRubies(
-      boxes,
-      geometries,
-      printed,
-      result.figures,
-    );
-    const projected = projectOcrReadingsWithHints(
-      paragraphs,
-      lines ?? [],
-      boxes.length,
-      rubyType,
-      filterRuby ? coveredKanjiByLine : undefined,
-    );
     const wordsByLine = projected.wordsByLine.map((words, line) =>
       words.map((word, index): OcrRubyWord & ProjectedOcrWord => ({
         ...word,
@@ -328,11 +313,10 @@ export function OcrTextLayer({
       fontSizes,
       textWidths,
       wordsByLine,
-      lookupHintsByLine: projected.lookupHintsByLine,
       placements: layoutResult.placements,
       unplacedKeys: layoutResult.unplacedKeys,
     };
-  }, [boxes, paragraphs, geometries, lines, rubyType, scaleX, scaleY, result, filterRuby]);
+  }, [boxes, geometries, projected, scaleX, scaleY, result, obstacleBoxes]);
 
   return (
     <div

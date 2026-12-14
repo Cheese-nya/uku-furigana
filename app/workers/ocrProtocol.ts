@@ -15,6 +15,7 @@ export type OcrWorkerRequest =
       modelBaseUrl: string;
       ortBaseUrl: string;
       lowMemory: boolean;
+      bundled?: boolean;
     }
   | {
       type: 'RECOGNIZE';

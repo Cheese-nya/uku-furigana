@@ -162,11 +162,10 @@ export function measureGlyphLayout(
   return { ...layout, glyphEdges: edges, lineGeometry: { angle, cells } };
 }
 
-function mergePrintedRubyBoxes(
-  existing: readonly OcrPrintedRubyBox[] | undefined,
-  heuristic: readonly OcrPrintedRubyBox[],
-): OcrPrintedRubyBox[] | undefined {
-  const base = existing ? [...existing] : [];
+/** Merge detector marks with geometric candidates for both fresh scans and older cached pages. */
+export function collectPrintedRubies(page: OcrPageResult): OcrPrintedRubyBox[] {
+  const heuristic = extractGeometricRubyBoxes(page.boxes);
+  const base = page.printedRubies ? [...page.printedRubies] : [];
   for (const candidate of heuristic) {
     const duplicate = base.some(item => {
       const ix = Math.max(0, Math.min(item.x + item.width, candidate.x + candidate.width) - Math.max(item.x, candidate.x));
@@ -177,18 +176,17 @@ function mergePrintedRubyBoxes(
     });
     if (!duplicate) base.push(candidate);
   }
-  return base.length ? base : undefined;
+  return base;
 }
 
 export function withOcrGlyphLayout(page: OcrPageResult, pixels: ImageData): OcrPageResult {
   if (!(page.pageWidth > 0 && page.pageHeight > 0) || !pixels.data.length) return page;
-  const heuristicRubies = extractGeometricRubyBoxes(page.boxes);
-  const printedRubies = mergePrintedRubyBoxes(page.printedRubies, heuristicRubies);
+  const printedRubies = collectPrintedRubies(page);
   return {
     ...page,
     glyphLayoutVersion: OCR_GLYPH_LAYOUT_VERSION,
     inkMask: measureOcrInk(pixels),
-    ...(printedRubies ? { printedRubies } : {}),
+    ...(printedRubies.length ? { printedRubies } : {}),
     boxes: page.boxes.map(box => {
       if (!box || typeof box.text !== 'string') return box;
       const layout = measureGlyphLayout(pixels, page, box);

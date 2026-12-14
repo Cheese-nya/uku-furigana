@@ -5,13 +5,16 @@ import {
   detectDeimPageVertical,
   detectionToRawBox,
   extractLineCropRgba,
+  findMissingVerticalMark,
   isRecognizableRole,
+  isVerticalOcrCrop,
   NDLOCR_RECOGNITION_VERSION,
   parseDeimOutput,
   prepareDeimInput,
   prepareParseqInput,
   recognitionRegions,
   routeParseqTier,
+  verifyVerticalMark,
   type DeimDetection,
   type LineCropRgba,
 } from '../utils/ndlocrCodec';
@@ -36,6 +39,7 @@ interface QueuedLineCrop {
   det: DeimDetection;
   crop: LineCropRgba | null;
   pageVertical: boolean;
+  markCheck?: { position: number; first: ReturnType<typeof decodeParseqLogits> };
 }
 
 interface BatchPageState {
@@ -54,6 +58,7 @@ let ort: OrtModule | null = null;
 let modelBaseUrl = './vendor/ndlocr-lite/';
 let ortBaseUrl = './vendor/ort/';
 let lowMemoryMode = false;
+let bundledRuntime = false;
 let webgpuSupported = false;
 let webgpuDisabled = false;
 let configuredThreads = 1;
@@ -200,7 +205,7 @@ async function getManagedSession(key: OcrModelKey): Promise<ManagedSession> {
   if (!ort) {
     ort = await loadWasmOnlyOrt();
   }
-  if (!store) store = new OcrModelStore();
+  if (!store) store = new OcrModelStore({ bundled: bundledRuntime });
   const bytes = await store.loadAsset(modelBaseUrl, key);
 
   const tryWebgpu = webgpuSupported && !webgpuDisabled;
@@ -529,7 +534,8 @@ async function runStageBatchedPages(
       }
 
       const figures = extractFigureBoxes(detections);
-      const pageVertical = detectDeimPageVertical(detections);
+      const regions = recognitionRegions(detections);
+      const pageVertical = detectDeimPageVertical(regions);
       const printedRubies = extractPrintedRubyBoxes(detections, pageVertical);
       const inkMask = measureOcrInk({
         data: rgba as Uint8ClampedArray<ArrayBuffer>,
@@ -537,7 +543,7 @@ async function runStageBatchedPages(
         height,
         colorSpace: 'srgb',
       });
-      const textDetections = recognitionRegions(detections).filter(det => {
+      const textDetections = regions.filter(det => {
         if (!isRecognizableRole(det.role)) return false;
         if (filterRuby && (det.role === 'ruby' || det.role === 'ad')) return false;
         return true;
@@ -560,7 +566,7 @@ async function runStageBatchedPages(
         tierQueues[tier].push({
           pageSlot: p,
           lineIdx: idx,
-          det,
+          det: { ...det, vertical: isVerticalOcrCrop(crop.width, crop.height, pageVertical) },
           crop,
           pageVertical,
         });
@@ -623,7 +629,9 @@ async function runStageBatchedPages(
           item.pageVertical,
           false,
         );
-        if (rec.rawLength >= 25) {
+        const position = item.det.vertical && rec.rawLength < 25 ? findMissingVerticalMark(crop, rec.text) : null;
+        if (position !== null) item.markCheck = { position, first: rec };
+        if (rec.rawLength >= 25 || item.markCheck) {
           tierQueues.parseq50.push(item);
         } else {
           pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = buildBoxWithGlyphLayout(item.det, rec.text, rec.confidence, crop);
@@ -642,7 +650,7 @@ async function runStageBatchedPages(
         if (cancelledTasks.has(taskId)) return null;
         const crop = item.crop;
         if (!crop) continue;
-        const rec = await runParseqOnCrop(
+        const second = await runParseqOnCrop(
           'parseq50',
           crop.rgba,
           crop.width,
@@ -651,7 +659,12 @@ async function runStageBatchedPages(
           cfg.charset,
           item.pageVertical,
           false,
-        );
+        ).catch(error => {
+          // An optional check must never invalidate a successful first reading.
+          if (item.markCheck) return item.markCheck.first;
+          throw error;
+        });
+        const rec = item.markCheck ? verifyVerticalMark(item.markCheck.first, second, item.markCheck.position) : second;
         if (rec.rawLength >= 45) {
           tierQueues.parseq100.push(item);
         } else {
@@ -769,6 +782,7 @@ onmessage = (event: MessageEvent<OcrWorkerRequest>) => {
       modelBaseUrl = req.modelBaseUrl;
       ortBaseUrl = req.ortBaseUrl;
       lowMemoryMode = req.lowMemory;
+      bundledRuntime = Boolean(req.bundled);
       webgpuDisabled = false;
       configuredThreads = resolveWasmNumThreads();
 
@@ -789,7 +803,7 @@ onmessage = (event: MessageEvent<OcrWorkerRequest>) => {
           ort = await loadWasmOnlyOrt();
           activeBackend = resolveWasmBackendKind();
         }
-        store = new OcrModelStore();
+        store = new OcrModelStore({ bundled: bundledRuntime });
         configData = await store.loadConfig(modelBaseUrl);
       })();
 

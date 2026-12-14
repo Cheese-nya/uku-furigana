@@ -410,6 +410,10 @@ class TestTier1Features(BaseE2ETestCase):
         page_keys = {e["pageKey"] for e in cached}
         self.assertTrue({"pdf:page:1", "pdf:page:2"}.issubset(page_keys), f"Missing pages in cache: {page_keys}")
         self.assertTrue(all(e["pageResult"].get("engineUsed") == "ndlocr-lite" for e in cached))
+        for entry in cached:
+            boxes = entry["pageResult"]["boxes"]
+            rects = {(b["x"], b["y"], b["width"], b["height"]) for b in boxes}
+            self.assertEqual(len(rects), len(boxes), f"Duplicate OCR lines on {entry['pageKey']}")
         all_text = " ".join(b.get("text", "") for e in cached for b in e["pageResult"].get("boxes", []))
         self.assertTrue(any(tok in all_text for tok in ("猫", "図書館", "吾輩")), f"Unexpected OCR text: {all_text!r}")
 
@@ -1354,8 +1358,12 @@ class TestTier1Features(BaseE2ETestCase):
         obs = sess.observe_ndlocr_requests()
         page = sess.open()
         sess.wait_for_dictionary_ready()
-        sess.upload_library_files(self.fixtures.scanned_image_epub, timeout_ms=30_000)
-        sess.confirm_import_preview()
+        sess.upload_library_files(self.fixtures.scanned_image_epub, timeout_ms=120_000)
+        sess.confirm_import_preview(timeout_ms=120_000)
+        cached = sess.inspect_idb_store("uku-ocr-cache", "pages")
+        ts_map = {e["pageKey"]: e["updatedAt"] for e in cached}
+        self.assertEqual(set(ts_map), {"epub:OEBPS/text/page1.xhtml#img-0", "epub:OEBPS/text/page2.xhtml#img-0"})
+        manifest_before = obs["manifest"]
         sess.open_book_in_reader("スキャン画像版EPUB")
         page.wait_for_function(
             "() => document.querySelectorAll('section ruby rt').length > 0 || (document.querySelector('section iframe')?.contentDocument?.querySelectorAll('ruby rt').length || 0) > 0",
@@ -1364,7 +1372,7 @@ class TestTier1Features(BaseE2ETestCase):
         p1_text = sess.extract_reader_base_text()
         self.assertTrue(any(tok in p1_text for tok in ("吾輩", "猫", "図書館")), f"Expected p1 OCR text, got {p1_text!r}")
         cache_p1 = sess.inspect_idb_store("uku-ocr-cache", "pages")
-        self.assertEqual(len(cache_p1), 1)
+        self.assertEqual({e["pageKey"]: e["updatedAt"] for e in cache_p1}, ts_map)
 
         sess.open_reader_toc("toc")
         page.locator('[role="dialog"] button', has_text="第2頁").first.click()
@@ -1382,9 +1390,8 @@ class TestTier1Features(BaseE2ETestCase):
             timeout=120_000,
         )
         cache_p2 = sess.inspect_idb_store("uku-ocr-cache", "pages")
-        self.assertGreaterEqual(len(cache_p2), 2)
-        manifest_before = obs["manifest"]
-        ts_map = {e["pageKey"]: e["updatedAt"] for e in cache_p2}
+        self.assertEqual({e["pageKey"]: e["updatedAt"] for e in cache_p2}, ts_map)
+        self.assertEqual(obs["manifest"], manifest_before, "Opening either spine must use the import cache")
 
         sess.open_reader_toc("toc")
         page.locator('[role="dialog"] button', has_text="第1頁").first.click()
