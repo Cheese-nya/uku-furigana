@@ -174,11 +174,11 @@ export function LlmFields({ settings, onSettingsChange, locale, t, loginNotice }
           <IconChevronDown size={16} />
         </button>
       </Field>
-      {modelsError && <p role="alert" className="-mt-1.5 mb-3 text-xs text-[var(--danger)]">{modelsError}</p>}
+      {modelsError && <p role="alert" className="-mt-1.5 mb-3 break-words [overflow-wrap:anywhere] text-xs text-[var(--danger)]">{modelsError}</p>}
       {listOpen && models && counts && (
         <div className="-mt-1.5 mb-3 max-h-[220px] overflow-y-auto rounded-xl bg-[var(--fill-2)] p-1">
           <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1.5 text-xs text-[var(--label-2)]">
-            <span>{fill(apiKey || keyOptional ? t.toolsModelSummary : t.toolsModelSummaryNoKey, counts)}</span>
+            <span className="min-w-0 flex-1">{fill(apiKey || keyOptional ? t.toolsModelSummary : t.toolsModelSummaryNoKey, counts)}</span>
             {(apiKey || keyOptional) && <button type="button" className="shrink-0 font-semibold text-[var(--label)]" onClick={() => setDetectRound(round => round + 1)}>{t.toolsRedetect}</button>}
           </div>
           {/* Nothing works: the platform's own reason (balance, real-name verification…) says why. */}
@@ -221,7 +221,7 @@ export function LlmFields({ settings, onSettingsChange, locale, t, loginNotice }
 
       <div className="mb-2 flex items-center gap-2.5 text-xs">
         <button type="button" className="btn shrink-0" disabled={status.state === 'running'} onClick={() => { void runTest(); }}>{t.toolsTest}</button>
-        <span className={`min-w-0 ${status.state === 'ok' ? 'text-[var(--ok)]' : status.state === 'fail' ? 'text-[var(--danger)]' : 'text-[var(--label-2)]'}`}>{status.text}</span>
+        <span className={`min-w-0 break-words [overflow-wrap:anywhere] ${status.state === 'ok' ? 'text-[var(--ok)]' : status.state === 'fail' ? 'text-[var(--danger)]' : 'text-[var(--label-2)]'}`}>{status.text}</span>
       </div>
       <p className="mx-0.5 mb-1 text-xs leading-normal text-[var(--label-3)]">{keyOptional ? t.toolsLlmLocalNote : t.toolsLlmNote}</p>
     </div>

@@ -47,6 +47,7 @@ export interface ImportQueueSummary {
 
 export interface ImportCommitArgs {
   itemId: string;
+  file?: File;
   parsed: ParsedBookFile;
   fingerprint: string;
   edit: ImportEdit;
@@ -70,6 +71,15 @@ export interface ImportQueueOptions {
 }
 
 const newId = () => `import:${Math.random().toString(36).slice(2, 10)}`;
+const OCR_PROGRESS_THROTTLE_MS = 200;
+
+interface LastProgressEntry {
+  stage: ImportStage;
+  bucket: string;
+  current: number;
+  total?: number;
+  timestamp: number;
+}
 
 /**
  * Sequential import queue. A single file always stops at the preview; a batch imports normal files
@@ -92,7 +102,7 @@ export function useImportQueue(options: ImportQueueOptions) {
   const abortRef = useRef<AbortController | null>(null);
   const runningRef = useRef(false);
   const runTokenRef = useRef(0);
-  const lastProgressRef = useRef(new Map<string, string>());
+  const lastProgressRef = useRef(new Map<string, LastProgressEntry>());
 
   const replaceItems = useCallback((next: ImportQueueItem[]) => {
     itemsRef.current = next;
@@ -100,12 +110,8 @@ export function useImportQueue(options: ImportQueueOptions) {
   }, []);
 
   const patchItem = useCallback((id: string, patch: Partial<ImportQueueItem>) => {
-    setItems(previous => {
-      const next = previous.map(item => (item.id === id ? { ...item, ...patch } : item));
-      itemsRef.current = next;
-      return next;
-    });
-  }, []);
+    replaceItems(itemsRef.current.map(item => item.id === id ? { ...item, ...patch } : item));
+  }, [replaceItems]);
 
   const waitReview = useCallback((state: ImportReviewState) => new Promise<ImportReviewDecision>(resolve => {
     reviewRef.current = { state, resolve };
@@ -132,10 +138,39 @@ export function useImportQueue(options: ImportQueueOptions) {
     const percent = next.total && next.total > 0
       ? Math.round(Math.min(1, Math.max(0, next.current / next.total)) * 100)
       : undefined;
-    // A 1000-page PDF reports every page; render at most once per 5% per stage.
-    const bucket = `${next.stage}:${percent === undefined ? '' : Math.floor(percent / 5)}`;
-    if (lastProgressRef.current.get(id) === bucket) return;
-    lastProgressRef.current.set(id, bucket);
+    const prev = lastProgressRef.current.get(id);
+    const now = Date.now();
+
+    if (next.stage === 'ocr') {
+      // OCR runs seconds per chunk/page; bypass the 5% bucket and update per page (throttled to <= 5Hz)
+      // so 100-300 page scanned PDFs show live page progress.
+      const stageChanged = !prev || prev.stage !== 'ocr';
+      const isFinalPage = next.total !== undefined && next.total > 0 && next.current >= next.total;
+      const pageChanged = !prev || prev.current !== next.current || prev.total !== next.total;
+      if (!stageChanged && !isFinalPage) {
+        if (!pageChanged) return;
+        if (now - prev.timestamp < OCR_PROGRESS_THROTTLE_MS) return;
+      }
+      lastProgressRef.current.set(id, {
+        stage: next.stage,
+        bucket: `${next.stage}:${next.current}/${next.total ?? ''}`,
+        current: next.current,
+        total: next.total,
+        timestamp: now,
+      });
+    } else {
+      // A 1000-page PDF reports every page; render at most once per 5% per stage.
+      const bucket = `${next.stage}:${percent === undefined ? '' : Math.floor(percent / 5)}`;
+      if (prev && prev.stage === next.stage && prev.bucket === bucket) return;
+      lastProgressRef.current.set(id, {
+        stage: next.stage,
+        bucket,
+        current: next.current,
+        total: next.total,
+        timestamp: now,
+      });
+    }
+
     patchItem(id, { progress: next });
     const state: ImportQueueProgress = { index, total, fileName, stage: next.stage, ...(percent !== undefined ? { percent } : {}) };
     setProgress(state);
@@ -278,6 +313,7 @@ export function useImportQueue(options: ImportQueueOptions) {
         try {
           const book = await optionsRef.current.commit({
             itemId: item.id,
+            file: item.file,
             parsed,
             fingerprint,
             edit,
@@ -286,7 +322,7 @@ export function useImportQueue(options: ImportQueueOptions) {
             folderId,
           });
           patchItem(item.id, { status: 'done' });
-          optionsRef.current.onCommitted?.(book, item, single);
+          optionsRef.current.onCommitted?.(book, { ...item, status: 'done', parsed, fingerprint, preview }, single);
           committed = true;
         } catch (error) {
           if (controller.signal.aborted || isAbortError(error)) {

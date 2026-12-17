@@ -38,12 +38,124 @@ interface PdfImageLike {
 }
 
 interface OpsLike {
+  [name: string]: number | undefined;
   paintImageXObject?: number;
   paintJpegXObject?: number;
   paintInlineImageXObject?: number;
   save?: number;
   restore?: number;
   transform?: number;
+}
+
+// Searchable scans often contain an invisible OCR transcript with approximate coordinates.
+export function hasInvisibleTranscript(
+  ops: Partial<Record<string, number>>,
+  list: { fnArray: number[]; argsArray: unknown[][] },
+): boolean {
+  let mode = 0;
+  let hasImage = false;
+  let hasInvisibleText = false;
+  const saved: number[] = [];
+  for (const [index, op] of list.fnArray.entries()) {
+    if (op === ops.save || op === ops.paintFormXObjectBegin) saved.push(mode);
+    else if (op === ops.restore || op === ops.paintFormXObjectEnd) mode = saved.pop() ?? 0;
+    else if (op === ops.setTextRenderingMode) mode = Number(list.argsArray[index]?.[0]);
+    else if (op === ops.paintImageXObject || op === ops.paintInlineImageXObject || op === ops.paintJpegXObject) {
+      hasImage = true;
+    } else if (
+      op === ops.showText ||
+      op === ops.showSpacedText ||
+      op === ops.nextLineShowText ||
+      op === ops.nextLineSetSpacingShowText
+    ) {
+      if (mode !== 3) return false;
+      hasInvisibleText = true;
+    }
+  }
+  return hasImage && hasInvisibleText;
+}
+
+/**
+ * Detect whether a PDF page paints at least one large raster image (area >= minAreaRatio of page)
+ * whose bounding box is not mostly covered by extracted native text spans.
+ */
+export function hasUncoveredLargeRasterImage(
+  ops: Partial<Record<string, number>>,
+  list: { fnArray: number[]; argsArray: unknown[][] },
+  pageSize: { width: number; height: number },
+  textCoverageBoxesPct: ReadonlyArray<{ xPct: number; yPct: number; widthPct: number; heightPct: number }> = [],
+  minAreaRatio = 0.25,
+): boolean {
+  if (!(pageSize.width > 0 && pageSize.height > 0)) return false;
+  const pageArea = pageSize.width * pageSize.height;
+  let ctm: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
+  const stack: Array<[number, number, number, number, number, number]> = [];
+  for (let i = 0; i < list.fnArray.length; i += 1) {
+    const fn = list.fnArray[i];
+    const args = list.argsArray[i] ?? [];
+    if (ops.save !== undefined && fn === ops.save) {
+      stack.push([...ctm]);
+      continue;
+    }
+    if (ops.restore !== undefined && fn === ops.restore) {
+      const prev = stack.pop();
+      if (prev) ctm = prev;
+      continue;
+    }
+    if (ops.transform !== undefined && fn === ops.transform) {
+      const m = Array.isArray(args[0]) ? (args[0] as number[]) : (args as number[]);
+      if (m.length >= 6 && m.every(v => typeof v === 'number' && Number.isFinite(v))) {
+        ctm = [
+          ctm[0] * m[0] + ctm[2] * m[1],
+          ctm[1] * m[0] + ctm[3] * m[1],
+          ctm[0] * m[2] + ctm[2] * m[3],
+          ctm[1] * m[2] + ctm[3] * m[3],
+          ctm[0] * m[4] + ctm[2] * m[5] + ctm[4],
+          ctm[1] * m[4] + ctm[3] * m[5] + ctm[5],
+        ];
+      }
+      continue;
+    }
+    if (
+      fn !== ops.paintImageXObject &&
+      fn !== ops.paintJpegXObject &&
+      fn !== ops.paintInlineImageXObject
+    ) {
+      continue;
+    }
+    // PDF unit-square image painted through current CTM.
+    const corners = [
+      [ctm[4], ctm[5]],
+      [ctm[0] + ctm[4], ctm[1] + ctm[5]],
+      [ctm[2] + ctm[4], ctm[3] + ctm[5]],
+      [ctm[0] + ctm[2] + ctm[4], ctm[1] + ctm[3] + ctm[5]],
+    ];
+    const xs = corners.map(c => c[0]);
+    const ys = corners.map(c => c[1]);
+    const x0 = Math.max(0, Math.min(...xs));
+    const x1 = Math.min(pageSize.width, Math.max(...xs));
+    const yBottom0 = Math.max(0, Math.min(...ys));
+    const yBottom1 = Math.min(pageSize.height, Math.max(...ys));
+    const w = Math.max(0, x1 - x0);
+    const h = Math.max(0, yBottom1 - yBottom0);
+    if ((w * h) / pageArea < minAreaRatio) continue;
+    if (textCoverageBoxesPct.length === 0) return true;
+
+    const imgXPct = (x0 / pageSize.width) * 100;
+    const imgWPct = (w / pageSize.width) * 100;
+    const imgYPct = ((pageSize.height - yBottom1) / pageSize.height) * 100;
+    const imgHPct = (h / pageSize.height) * 100;
+    const imgAreaPct = imgWPct * imgHPct;
+    let coveredArea = 0;
+    for (const span of textCoverageBoxesPct) {
+      const ix = Math.max(0, Math.min(imgXPct + imgWPct, span.xPct + span.widthPct) - Math.max(imgXPct, span.xPct));
+      const iy = Math.max(0, Math.min(imgYPct + imgHPct, span.yPct + span.heightPct) - Math.max(imgYPct, span.yPct));
+      coveredArea += ix * iy;
+    }
+    // If native text spans cover < 25% of this large raster region, it likely contains scanned text/art.
+    if (imgAreaPct > 0 && coveredArea / imgAreaPct < 0.25) return true;
+  }
+  return false;
 }
 
 export interface PdfImageExtractionOptions {

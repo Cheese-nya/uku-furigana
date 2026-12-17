@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadTypescript } from './loadTypescript.mjs';
 
-const { lookupAt, deinflect, INFLECTION_LABELS } = loadTypescript('../app/utils/lookup.ts');
+const { lookupAt, lookupOcrAt, deinflect, INFLECTION_LABELS } = loadTypescript('../app/utils/lookup.ts');
 
 // Tokens as kuromoji gives them (offsets filled in from the surfaces).
 function tokens(...list) {
@@ -67,4 +67,20 @@ test('our deinflector reaches the dictionary form through several steps', () => 
   assert.ok(deinflect('読んで').includes('読む'));
   assert.ok(deinflect('来られる').includes('来る'));
   assert.ok(deinflect('高かった').includes('高い'));
+});
+
+test('lookupOcrAt recovers split OCR headwords across token boundaries', async () => {
+  const ocrDict = [
+    ...DICT,
+    { term: '仕方がない', reading: 'しかたがない' },
+    { term: '吾輩', reading: 'わがはい' },
+  ].map(entry => ({ dict: 'd', tags: [], glosses: ['x'], examples: [], score: 0, ...entry }));
+  const ocrFind = async terms => ocrDict.filter(entry => terms.includes(entry.term));
+
+  const text = '吾輩は猫である';
+  const list = tokens(['吾', '名詞'], ['輩', '名詞'], ['は', '助詞'], ['猫', '名詞'], ['で', '助動詞'], ['ある', '動詞']);
+  const res = await lookupOcrAt(text, 0, list, ocrFind);
+  assert.ok(res);
+  assert.equal(res.query, '吾輩');
+  assert.deepEqual([res.start, res.end], [0, 2]);
 });

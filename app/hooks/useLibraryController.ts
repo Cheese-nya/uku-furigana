@@ -12,6 +12,8 @@ import { buildImportPreview, importEditToUpsertInput, importStageText } from '..
 import { useImportQueue, type ImportCommitArgs, type ImportQueueSummary } from './useImportQueue';
 import { logEvent } from '../utils/appLog';
 import { deleteBookAssets, downscaleCover, putBookAssets } from '../utils/assetStore';
+import { deleteBookSource, saveBookSource } from '../utils/bookSourceStore';
+import { deleteBookOcrCache, saveBookOcrPages } from '../utils/ocrCacheStore';
 import type { ToastState } from '../components/GlassToast';
 import { upsertRubyOverride, type RubyOverride } from '../utils/rubyOverrides';
 import { saveCorrections } from '../utils/correctionStorage';
@@ -153,7 +155,7 @@ export function useLibraryController({
   // scrolling; leaving the page (or the app going to the background) saves at once.
   useEffect(() => {
     if (!libraryReady) return;
-    const save = () => { void saveLibraryWithFallback(libraryDb); };
+    const save = () => { void saveLibraryWithFallback(libraryDbRef.current); };
     const timer = setTimeout(save, 1200);
     const flush = () => { if (document.visibilityState === 'hidden') { clearTimeout(timer); save(); } };
     document.addEventListener('visibilitychange', flush);
@@ -247,7 +249,7 @@ export function useLibraryController({
    * bookmarks and notes) and replaces its illustration assets; "keep both" always allocates a fresh id.
    */
   const commitParsedImport = async ({
-    parsed, fingerprint, edit, duplicate, duplicateMode,
+    parsed, file, fingerprint, edit, duplicate, duplicateMode,
   }: ImportCommitArgs): Promise<BookItem> => {
     const keepBoth = duplicateMode === 'keep-both' && Boolean(duplicate);
     const generatedId = keepBoth ? `book:${uniqueId()}` : undefined;
@@ -264,7 +266,54 @@ export function useLibraryController({
     if (!book) throw new Error('Imported book was not written to the library');
     if (duplicateMode === 'merge' && duplicate) await deleteBookAssets(book.bookId);
     if (parsed.images.length) await putBookAssets(book.bookId, parsed.images);
+
+    const sourceBlob = (parsed.format === 'pdf' || parsed.format === 'epub')
+      ? (parsed.sourceFile ?? file)
+      : undefined;
+    if (sourceBlob && (parsed.format === 'pdf' || parsed.format === 'epub')) {
+      const defaultMime = parsed.format === 'pdf' ? 'application/pdf' : 'application/epub+zip';
+      const namedFile = (typeof File !== 'undefined' && sourceBlob instanceof File)
+        ? sourceBlob.name
+        : ('name' in sourceBlob && typeof (sourceBlob as { name?: unknown }).name === 'string')
+          ? (sourceBlob as { name: string }).name
+          : '';
+      const fileName = namedFile.trim() || `${book.title}.${parsed.format}`;
+      try {
+        await saveBookSource(book.bookId, {
+          blob: sourceBlob,
+          format: parsed.format,
+          fileName,
+          mimeType: sourceBlob.type || defaultMime,
+        });
+      } catch (error) {
+        logEvent('warn', 'import', `saveBookSource failed (${book.bookId}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else if (duplicateMode === 'merge' && duplicate) {
+      try {
+        await deleteBookSource(book.bookId);
+      } catch (error) {
+        logEvent('warn', 'import', `deleteBookSource failed (${book.bookId}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    if (duplicateMode === 'merge' && duplicate) {
+      try {
+        await deleteBookOcrCache(book.bookId);
+      } catch (error) {
+        logEvent('warn', 'import', `deleteBookOcrCache failed (${book.bookId}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (parsed.ocrPages?.length) {
+      try {
+        await saveBookOcrPages(book.bookId, parsed.ocrPages);
+      } catch (error) {
+        logEvent('warn', 'import', `saveBookOcrPages failed (${book.bookId}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+
+    // The import is complete only after the source and its library entry can be reopened.
     libraryDbRef.current = next;
+    await saveLibraryWithFallback(next);
     setLibraryDb(next);
     setActiveBookId(book.bookId);
     return book;
@@ -475,6 +524,8 @@ export function useLibraryController({
 
   const handleDeleteBook = (bookId: string) => {
     void deleteBookAssets(bookId).catch(() => undefined);
+    void deleteBookSource(bookId).catch(() => undefined);
+    void deleteBookOcrCache(bookId).catch(() => undefined);
     setLibraryDb(previous => deleteBook(previous, bookId));
     if (activeBookId === bookId) setActiveBookId(null);
     if (editorBookId === bookId) setEditorBookId(null);

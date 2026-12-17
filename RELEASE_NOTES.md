@@ -1,3 +1,91 @@
+# 🎏 浮く Uku Furigana V1.9.0-rc.6 发布说明 (Release Notes)
+
+## 原图嵌字与密排优化
+- **原印振假名边界修正**：收紧原书已印振假名的归属判定边界，修复已有振假名误吞相邻未注音汉字的问题。
+- **密集排版避让与性能**：优化多词避让、页边对齐与字号缩让策略，减少密排场景下不必要的注音隐藏，并大幅降低遮挡检测中的字宽重复测量开销。
+
+## 本地 OCR 识别与导入批处理
+- **竖排漏标点复核**：对竖排短行增加漏标点复检机制（复检失败自动回退首次结果），改善后续分词、读音判定与注音定位偏移。
+- **导入去重与内存边界**：消除扫描页重复 OCR 识别并收紧混合 PDF 未覆盖大图触发阈值，限制纯图 EPUB 导入批量光栅化的峰值内存占用；部分页面识别失败时保留已成功页面结果，非 Web 端启用内置模型缓存标记。
+
+## English
+- **Original-Page Furigana & Dense Typesetting**: Tightened printed-ruby attribution boundaries so adjacent unannotated kanji are no longer suppressed; refined dense-layout staggering, edge alignment, and sizing to retain more visible furigana while cutting redundant occlusion glyph measurements.
+- **Vertical OCR Punctuation & Bounded Import Batches**: Added optional vertical punctuation re-verification for short vertical lines (safely falling back to the primary reading on error) to improve tokenization and placement; eliminated duplicate scan OCR passes, tightened uncovered raster thresholds on hybrid PDFs, bounded batch rasterization memory for image EPUBs, preserved partial page results on per-page errors, and enabled bundled model caching off-web.
+
+---
+
+# 🎏 浮く Uku Furigana V1.9.0-rc.5 发布说明 (Release Notes)
+
+## 原图振假名重排与去重
+- **原书印刷振假名归属去重**：自动识别并关联原书已有印刷振假名（含 `block_rubi` 与几何小字）和傍点；已有注音的汉字不重复叠加假名，插图内框与傍点（`emphasis`）仅参与避障而不会误吞汉字注音。
+- **段落注音回投与联合避让排版**：按段落语境标注后再映射回原文行框，支持单字注音 / 熟字训整词标注、跨行词条点击查词提示，以及基于油墨掩码、`0.5x` 基准字号与 PAV 保序算法的多词错位避让；密排实在无法无遮挡落位的词条会给出弱视觉指示并支持直接点击查看读音。
+
+## 混合 PDF 与纯图 EPUB
+- **混合扫描 PDF 与纯图 EPUB 预处理**：自动检测透明隐藏 OCR 文字层并改用本地 OCR 替换，保留混合页未被可选文字覆盖大图的 OCR 缓存；纯图 EPUB 支持导入期批量光栅化与 OCR 预热，同时完整兼容旧版 OCR 缓存。
+
+## 桌面端按需高精度字级定位（实验性）
+- **按需精修（`linux-x86_64` 已验证）**：桌面端可在「阅读工具 → 本地 OCR」按需下载 `findtextCenterNet`（约 234 MB，支持断点续传、SHA-256 校验、取消与一键移除），仅针对当前阅读页的斜行、密排或原印振假名密集区域在后台独立 Worker 精修字框，空闲 90 秒自动释放内存。
+
+## English
+- **Original-Page Furigana Deduplication & Joint Placement**: Attributes printed rubies (including `block_rubi` and thin geometric marks) to base kanji to suppress duplicate furigana while keeping emphasis dots (bouten) and illustrations as obstacle-only; projects paragraph-level readings back to line boxes with mono-ruby vs jukujikun grouping, cross-line lookup hints, W3C `0.5x` baseline sizing, PAV collision staggering, ink-mask collision checks, and tap-to-view indicators when ultra-dense spans cannot fit without overlap.
+- **Hybrid PDFs & Image EPUBs**: Replaces invisible embedded OCR text layers with clean local OCR, caches hybrid OCR outside selectable text on uncovered large raster regions, pre-OCRs image EPUBs on import, and remains backwards-compatible with legacy OCR caches.
+- **On-Demand Desktop Precision Glyph Alignment (Verified on `linux-x86_64`)**: Optional on-demand download (~234 MB `findtextCenterNet`, with `Range` resume, SHA-256 verification, cancel, and removal) refines skewed, packed, or ruby-heavy regions on the active page in an isolated WASM worker and auto-releases idle sessions after 90s.
+
+---
+
+# 🎏 浮く Uku Furigana V1.9.0-rc.4 发布说明 (Release Notes)
+
+## 本地 OCR 加速
+- **消除模型反复重载与扫描 PDF 双重解码**：扫描版 PDF 导入先进行轻量文本探测，跳过无效全页拆图；桌面端 4 模型会话常驻缓存，低内存/移动端改用分块分阶段批处理（`DEIM → PARSeq30 → 50 → 100`），大幅降低整本扫描书导入耗时与峰值内存。
+- **全平台硬件与并行加速**：支持 WebGPU 优先推理（不兼容设备自动静默回退 WASM）、桌面端启用跨源隔离多线程 WASM SIMD（`COOP` / `COEP: credentialless`）、零拷贝图像传输与向量化预处理/稀疏 Softmax，macOS / iOS Apple Vision 开启 2 路受控并发，OCR 进度逐页平滑刷新。
+
+## 识别准确度与排版重建
+- **识别纠偏**：修复横排单字/短词方框被误旋 90° 的问题，补充行裁剪安全留白与超长竖排行上下切分，清理多余 CJK 空格并保守修复片假名竖排长音；macOS / iOS Apple Vision 识别语言收紧为 `ja-JP` / `en-US` 并启用 Revision 3，消除简体汉字误偏；双页跨页（見開き）自动提升渲染分辨率至 2200px。
+- **排版与插图保留**：升级 `ocrLayout` 支持日语首行缩进（一字下げ）与行尾留白分段、同行/同栏碎片拼接、見開き双页与二段组阅读顺序、字符加权正文厚度与增强双层去振假名、竖排左右外边距柱/页码清理；扫描版 PDF 与多图导入自动保留彩页与正文插图，同时继续兼容原版视图字形对齐注音与缓存预填充。
+
+## English
+- **Faster Local Offline OCR**: Eliminated redundant Pass-1 image decoding on scanned PDFs, kept all 4 NDLOCR-Lite sessions resident on desktop, added chunked stage-batched inference (`DEIM → PARSeq30 → 50 → 100`) on low-memory devices, enabled lazy WebGPU acceleration with safe WASM fallback, enabled cross-origin isolated multi-threaded WASM SIMD on desktop, vectorized preprocessing/softmax, added 2-way Apple Vision concurrency, and smoothed per-page OCR progress reporting.
+- **Improved Recognition & Layout Reconstruction**: Fixed horizontal square-box over-rotation, added safe line-crop padding and vertical long-line splitting, tightened Apple Vision languages to `ja-JP`/`en-US` with Revision 3, boosted spread render resolution to 2200px, added first-line indent and end-margin paragraph detection, collinear fragment merging, spread/two-tier (二段組) reading order, weighted-body dual ruby filtering, vertical outer-margin folio cleanup, and scan illustration preservation alongside original-view glyph-aligned furigana.
+
+---
+
+# 🎏 浮く Uku Furigana V1.9.0-rc.3 发布说明 (Release Notes)
+
+## Linux
+
+- 新增 Linux 桌面版，内置日语词典和本地 OCR 模型。Arch Linux、CachyOS 可下载 `uku-furigana-1.9.0rc3-1-any.pkg.tar.zst`，运行 `sudo pacman -U ./uku-furigana-1.9.0rc3-1-any.pkg.tar.zst` 后从应用菜单启动。
+- 其他 Linux 发行版可使用 `Uku-Furigana-v1.9.0-rc.3-linux.tar.gz`。运行环境与启动方式见 [Linux 安装说明](https://github.com/Cheese-nya/uku-furigana/blob/v1.9.0-rc.3/docs/LINUX.md)。
+
+## 阅读器
+
+- PDF 原版视图按印刷字形对齐假名，修正 PDF 隐藏文字层多余空格造成的偏移和误读。
+- 扫描页的假名使用透明底。横排显示在正文上方，竖排显示在正文右侧。混合 PDF 已有可选文字的区域只显示一层注音。
+- 补齐 PDF 图像解码资源，改善 JBIG2 扫描书页的渲染。
+
+## English
+
+- Added a Linux desktop build, a native pacman package for Arch Linux and CachyOS, and a tarball for other distributions. The bundles include Japanese dictionaries and local OCR models.
+- Aligned original-layout PDF furigana to printed glyphs and corrected readings affected by spaces in extracted text.
+- Kept OCR furigana transparent and filtered duplicate readings where a mixed PDF has selectable text. Included the decoder assets needed for JBIG2 scanned pages.
+
+---
+
+# 🎏 浮く Uku Furigana V1.9.0-rc.2 发布说明 (Release Notes)
+
+## 改进与修复
+
+- PDF 和 EPUB 原版阅读保留页面图像和书籍排版，可切换到重排视图。
+- 扫描页经过本地 OCR 后，假名以透明底叠加在原页上。横排读音在原字上方，竖排读音在原字右侧。
+- 修复竖排 EPUB 注音造成的正文重叠，支持按 Escape 关闭查词浮层，并恢复 EPUB 内嵌样式表的多级引用。
+
+## English
+
+- The original PDF and EPUB reader preserves page images and book layout and offers a reflowed view.
+- After local OCR, furigana appears on a transparent overlay above horizontal text and to the right of vertical text.
+- Fixed overlapping base text under ruby in vertical EPUBs, enabled Escape to close word lookup, and restored nested EPUB stylesheet imports.
+
+---
+
 # 🎏 浮く Uku Furigana V1.9.0-rc.1 发布说明 (Release Notes)
 
 > **版本标签 (Tag)**: `v1.9.0-rc.1`

@@ -1,40 +1,91 @@
-import * as ort from 'onnxruntime-web/wasm';
-import type { OcrWorkerRequest, OcrWorkerResponse } from './ocrProtocol';
+import type * as OrtTypes from 'onnxruntime-web';
+import type { OcrWorkerBackendKind, OcrWorkerRequest, OcrWorkerResponse } from './ocrProtocol';
 import {
   decodeParseqLogits,
+  detectDeimPageVertical,
   detectionToRawBox,
+  extractLineCropRgba,
+  findMissingVerticalMark,
   isRecognizableRole,
+  isVerticalOcrCrop,
+  NDLOCR_RECOGNITION_VERSION,
   parseDeimOutput,
   prepareDeimInput,
   prepareParseqInput,
+  recognitionRegions,
   routeParseqTier,
+  verifyVerticalMark,
   type DeimDetection,
+  type LineCropRgba,
 } from '../utils/ndlocrCodec';
 import { OcrModelStore, type OcrConfigData, type OcrModelKey } from '../utils/ocrModelStore';
-import type { OcrRawBox } from '../utils/ocrTypes';
+import type { OcrFigureBox, OcrPageResult, OcrPrintedRubyBox, OcrRawBox } from '../utils/ocrTypes';
+import { OCR_GLYPH_LAYOUT_VERSION, measureGlyphLayout } from '../utils/ocrGlyphLayout';
+import { measureOcrInk } from '../utils/ocrInkMask';
 
+type OrtModule = typeof OrtTypes;
 type ParseqTier = Exclude<OcrModelKey, 'deim'>;
 
 interface ManagedSession {
   key: OcrModelKey;
-  session: ort.InferenceSession;
+  session: OrtTypes.InferenceSession;
   lastUsed: number;
+  usedWebgpu: boolean;
+}
+
+interface QueuedLineCrop {
+  pageSlot: number;
+  lineIdx: number;
+  det: DeimDetection;
+  crop: LineCropRgba | null;
+  pageVertical: boolean;
+  markCheck?: { position: number; first: ReturnType<typeof decodeParseqLogits> };
+}
+
+interface BatchPageState {
+  pageIndex: number;
+  pageWidth: number;
+  pageHeight: number;
+  figures: OcrFigureBox[];
+  printedRubies: OcrPrintedRubyBox[];
+  inkMask?: OcrPageResult['inkMask'];
+  resultsByIndex: Array<OcrRawBox | null>;
 }
 
 const send = (msg: OcrWorkerResponse) => postMessage(msg);
 
+let ort: OrtModule | null = null;
 let modelBaseUrl = './vendor/ndlocr-lite/';
+let ortBaseUrl = './vendor/ort/';
 let lowMemoryMode = false;
+let bundledRuntime = false;
+let webgpuSupported = false;
+let webgpuDisabled = false;
+let configuredThreads = 1;
+let activeBackend: OcrWorkerBackendKind = 'wasm-st';
 let configData: OcrConfigData | null = null;
 let store: OcrModelStore | null = null;
 let initPromise: Promise<void> | null = null;
 
 const activeSessions = new Map<OcrModelKey, ManagedSession>();
 const cancelledTasks = new Set<number>();
+let workQueue: Promise<void> = Promise.resolve();
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
+let idleGeneration = 0;
 const IDLE_RELEASE_MS = 60_000;
 
+function enqueueWork(fn: () => Promise<void>): void {
+  workQueue = workQueue.then(fn, fn);
+}
+
+const TIER_DIMS: Record<ParseqTier, [number, number]> = {
+  parseq30: [256, 24],
+  parseq50: [384, 24],
+  parseq100: [768, 24],
+};
+
 function clearIdleTimer() {
+  idleGeneration += 1;
   if (idleTimer !== null) {
     clearTimeout(idleTimer);
     idleTimer = null;
@@ -43,9 +94,55 @@ function clearIdleTimer() {
 
 function scheduleIdleRelease() {
   clearIdleTimer();
+  const gen = idleGeneration;
   idleTimer = setTimeout(() => {
-    void releaseAllSessions();
+    idleTimer = null;
+    enqueueWork(async () => {
+      if (gen !== idleGeneration) return;
+      await releaseAllSessions();
+    });
   }, IDLE_RELEASE_MS);
+}
+
+async function probeWebGpu(): Promise<boolean> {
+  try {
+    if (typeof navigator === 'undefined' || !('gpu' in navigator)) return false;
+    const gpu = (navigator as Navigator & { gpu?: { requestAdapter?: () => Promise<unknown | null> } }).gpu;
+    if (!gpu || typeof gpu.requestAdapter !== 'function') return false;
+    const adapter = await gpu.requestAdapter();
+    return Boolean(adapter);
+  } catch {
+    return false;
+  }
+}
+
+function resolveWasmNumThreads(): number {
+  const canUseThreads =
+    typeof SharedArrayBuffer !== 'undefined' &&
+    typeof self !== 'undefined' &&
+    Boolean((self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated);
+  if (!canUseThreads) return 1;
+  const cores =
+    typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number' && navigator.hardwareConcurrency > 0
+      ? navigator.hardwareConcurrency
+      : 4;
+  return Math.max(1, Math.min(4, cores - 1));
+}
+
+function configureOrtEnv(module: OrtModule): void {
+  module.env.wasm.wasmPaths = ortBaseUrl;
+  module.env.wasm.simd = true;
+  module.env.wasm.numThreads = configuredThreads;
+}
+
+async function loadWasmOnlyOrt(): Promise<OrtModule> {
+  const mod = (await import('onnxruntime-web/wasm')) as unknown as OrtModule;
+  configureOrtEnv(mod);
+  return mod;
+}
+
+function resolveWasmBackendKind(): OcrWorkerBackendKind {
+  return configuredThreads > 1 ? 'wasm-mt' : 'wasm-st';
 }
 
 async function releaseSession(key: OcrModelKey) {
@@ -67,17 +164,32 @@ async function releaseAllSessions() {
   }
 }
 
-async function getSession(key: OcrModelKey): Promise<ort.InferenceSession> {
+async function disableWebGpuAndResetSessions() {
+  webgpuDisabled = true;
+  activeBackend = resolveWasmBackendKind();
+  const keys = Array.from(activeSessions.entries())
+    .filter(([, entry]) => entry.usedWebgpu)
+    .map(([key]) => key);
+  for (const key of keys) {
+    await releaseSession(key);
+  }
+}
+
+async function getManagedSession(key: OcrModelKey): Promise<ManagedSession> {
   clearIdleTimer();
   const existing = activeSessions.get(key);
-  if (existing) {
+  if (existing && (!existing.usedWebgpu || !webgpuDisabled)) {
     existing.lastUsed = Date.now();
-    return existing.session;
+    return existing;
+  }
+  if (existing) {
+    await releaseSession(key);
   }
 
-  // Low-memory devices hold at most 1 session at a time; desktops keep an LRU cap of 2.
-  const maxCached = lowMemoryMode ? 0 : 1;
-  while (activeSessions.size > maxCached) {
+  // Desktop keeps all 4 sessions (deim + 3 parseq tiers) resident to avoid session thrashing;
+  // low-memory devices hold at most 1 session at a time and rely on stage-batched chunk execution.
+  const maxSessions = lowMemoryMode ? 1 : 4;
+  while (activeSessions.size >= maxSessions) {
     let oldestKey: OcrModelKey | null = null;
     let oldestTime = Infinity;
     for (const [k, entry] of activeSessions) {
@@ -90,17 +202,78 @@ async function getSession(key: OcrModelKey): Promise<ort.InferenceSession> {
     else break;
   }
 
-  if (!store) store = new OcrModelStore();
+  if (!ort) {
+    ort = await loadWasmOnlyOrt();
+  }
+  if (!store) store = new OcrModelStore({ bundled: bundledRuntime });
   const bytes = await store.loadAsset(modelBaseUrl, key);
-  const session = await ort.InferenceSession.create(new Uint8Array(bytes), {
-    executionProviders: ['wasm'],
-    graphOptimizationLevel: 'all',
-  });
-  activeSessions.set(key, { key, session, lastUsed: Date.now() });
-  return session;
+
+  const tryWebgpu = webgpuSupported && !webgpuDisabled;
+  if (tryWebgpu) {
+    try {
+      const session = await ort.InferenceSession.create(new Uint8Array(bytes), {
+        executionProviders: ['webgpu', 'wasm'],
+        graphOptimizationLevel: 'all',
+      });
+      const managed: ManagedSession = { key, session, lastUsed: Date.now(), usedWebgpu: true };
+      activeSessions.set(key, managed);
+      return managed;
+    } catch {
+      await disableWebGpuAndResetSessions();
+    }
+  }
+
+  try {
+    const session = await ort.InferenceSession.create(new Uint8Array(bytes), {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all',
+    });
+    const managed: ManagedSession = { key, session, lastUsed: Date.now(), usedWebgpu: false };
+    activeSessions.set(key, managed);
+    return managed;
+  } catch (wasmErr) {
+    // If the webgpu/asyncify module failed to initialize even on WASM EP, switch cleanly to the pure WASM build
+    // and release every session from the old ORT module so sessions and tensors never mix across modules.
+    if (webgpuSupported) {
+      webgpuSupported = false;
+      webgpuDisabled = true;
+      activeBackend = resolveWasmBackendKind();
+      await releaseAllSessions();
+      ort = await loadWasmOnlyOrt();
+      const session = await ort.InferenceSession.create(new Uint8Array(bytes), {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+      });
+      const managed: ManagedSession = { key, session, lastUsed: Date.now(), usedWebgpu: false };
+      activeSessions.set(key, managed);
+      return managed;
+    }
+    throw wasmErr;
+  }
 }
 
-function resolveInputDims(session: ort.InferenceSession, fallbackW: number, fallbackH: number): { width: number; height: number } {
+async function runWithSessionFallback<T>(
+  key: OcrModelKey,
+  execute: (session: OrtTypes.InferenceSession, ortMod: OrtModule) => Promise<T>,
+): Promise<T> {
+  const managed = await getManagedSession(key);
+  if (!ort) throw new Error('ONNX Runtime not initialized');
+  try {
+    return await execute(managed.session, ort);
+  } catch (error) {
+    if (!managed.usedWebgpu) throw error;
+    await disableWebGpuAndResetSessions();
+    const fallback = await getManagedSession(key);
+    if (!ort) throw new Error('ONNX Runtime not initialized');
+    return execute(fallback.session, ort);
+  }
+}
+
+function resolveInputDims(
+  session: OrtTypes.InferenceSession,
+  fallbackW: number,
+  fallbackH: number,
+): { width: number; height: number } {
   const meta = (session as unknown as {
     inputMetadata?: Array<{ shape?: Array<number | string>; dimensions?: Array<number | string> }>;
   }).inputMetadata;
@@ -115,7 +288,7 @@ function resolveInputDims(session: ort.InferenceSession, fallbackW: number, fall
   return { width: fallbackW, height: fallbackH };
 }
 
-function readDeimOutputs(session: ort.InferenceSession, results: Record<string, ort.Tensor>) {
+function readDeimOutputs(session: OrtTypes.InferenceSession, results: Record<string, OrtTypes.Tensor>) {
   const names = session.outputNames;
   const labelsTensor = results[names[0]];
   const boxesTensor = results[names[1]];
@@ -129,7 +302,7 @@ function readDeimOutputs(session: ort.InferenceSession, results: Record<string, 
   };
 }
 
-function disposeTensors(tensors: Record<string, ort.Tensor>) {
+function disposeTensors(tensors: Record<string, OrtTypes.Tensor>) {
   for (const tensor of Object.values(tensors)) {
     try {
       tensor.dispose();
@@ -139,224 +312,561 @@ function disposeTensors(tensors: Record<string, ort.Tensor>) {
   }
 }
 
+function extractFigureBoxes(detections: readonly DeimDetection[]): OcrFigureBox[] {
+  const figures: OcrFigureBox[] = [];
+  for (const det of detections) {
+    if (det.role !== 'figure') continue;
+    const [x1, y1, x2, y2] = det.box;
+    figures.push({
+      x: x1,
+      y: y1,
+      width: x2 - x1,
+      height: y2 - y1,
+      confidence: det.confidence,
+      className: det.className,
+    });
+  }
+  return figures;
+}
+
+function extractPrintedRubyBoxes(
+  detections: readonly DeimDetection[],
+  pageVertical: boolean,
+): OcrPrintedRubyBox[] {
+  const rubies: OcrPrintedRubyBox[] = [];
+  for (const det of detections) {
+    if (det.role !== 'ruby') continue;
+    const [x1, y1, x2, y2] = det.box;
+    const width = Math.max(0, x2 - x1);
+    const height = Math.max(0, y2 - y1);
+    if (width <= 0 || height <= 0) continue;
+    rubies.push({
+      x: x1,
+      y: y1,
+      width,
+      height,
+      confidence: det.confidence,
+      vertical: height > width * 1.15 || (pageVertical && height >= width),
+      kind: 'ruby',
+      source: 'deim',
+    });
+  }
+  return rubies;
+}
+
+async function runDeimOnPage(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  classes: string[],
+): Promise<DeimDetection[]> {
+  return runWithSessionFallback('deim', async (deimSession, ortMod) => {
+    const { width: deimW, height: deimH } = resolveInputDims(deimSession, 800, 800);
+    const prepared = prepareDeimInput(rgba, width, height, deimW, deimH);
+    const imgTensor = new ortMod.Tensor('float32', prepared.tensor, [1, 3, deimH, deimW]);
+    const sizeTensor = new ortMod.Tensor('int64', prepared.origTargetSizes, [1, 2]);
+    const feeds: Record<string, OrtTypes.Tensor> = {
+      [deimSession.inputNames[0]]: imgTensor,
+    };
+    if (deimSession.inputNames[1]) {
+      feeds[deimSession.inputNames[1]] = sizeTensor;
+    }
+
+    let deimOutputs: Record<string, OrtTypes.Tensor> | null = null;
+    try {
+      deimOutputs = await deimSession.run(feeds);
+      return parseDeimOutput(readDeimOutputs(deimSession, deimOutputs), {
+        maxWh: prepared.maxWh,
+        origWidth: width,
+        origHeight: height,
+        inputWidth: deimW,
+        inputHeight: deimH,
+        classes,
+      });
+    } finally {
+      imgTensor.dispose();
+      sizeTensor.dispose();
+      if (deimOutputs) disposeTensors(deimOutputs);
+    }
+  });
+}
+
 async function runParseqOnCrop(
-  session: ort.InferenceSession,
+  tier: ParseqTier,
   rgba: Uint8ClampedArray,
   imgW: number,
   imgH: number,
   box: readonly [number, number, number, number],
   charset: readonly string[],
-  fallbackW: number,
-  fallbackH: number,
+  pageVertical: boolean,
+  padBox: boolean,
 ) {
-  const { width: targetW, height: targetH } = resolveInputDims(session, fallbackW, fallbackH);
-  const inputData = prepareParseqInput(rgba, imgW, imgH, box, targetW, targetH);
-  const inputName = session.inputNames[0];
-  const inputTensor = new ort.Tensor('float32', inputData, [1, 3, targetH, targetW]);
-  const outputs = await session.run({ [inputName]: inputTensor });
-  inputTensor.dispose();
-  try {
-    const outTensor = outputs[session.outputNames[0]];
-    const dims = outTensor.dims;
-    const seqLen = dims[1];
-    const vocabSize = dims[2];
-    return decodeParseqLogits(outTensor.data as Float32Array, seqLen, vocabSize, charset);
-  } finally {
-    disposeTensors(outputs);
-  }
+  const [fallbackW, fallbackH] = TIER_DIMS[tier];
+  return runWithSessionFallback(tier, async (session, ortMod) => {
+    const { width: targetW, height: targetH } = resolveInputDims(session, fallbackW, fallbackH);
+    const inputData = prepareParseqInput(rgba, imgW, imgH, box, targetW, targetH, {
+      pageVertical,
+      padBox,
+    });
+    const inputName = session.inputNames[0];
+    const inputTensor = new ortMod.Tensor('float32', inputData, [1, 3, targetH, targetW]);
+    let outputs: Record<string, OrtTypes.Tensor> | null = null;
+    try {
+      outputs = await session.run({ [inputName]: inputTensor });
+      const outTensor = outputs[session.outputNames[0]];
+      const dims = outTensor.dims;
+      const seqLen = dims[1];
+      const vocabSize = dims[2];
+      return decodeParseqLogits(outTensor.data as Float32Array, seqLen, vocabSize, charset);
+    } finally {
+      inputTensor.dispose();
+      if (outputs) disposeTensors(outputs);
+    }
+  });
 }
 
-const TIER_DIMS: Record<ParseqTier, [number, number]> = {
-  parseq30: [256, 24],
-  parseq50: [384, 24],
-  parseq100: [768, 24],
-};
+async function runParseq100WithSplit(
+  crop: LineCropRgba,
+  pageVertical: boolean,
+  charset: readonly string[],
+): Promise<{ text: string; confidence: number }> {
+  const fullBox: [number, number, number, number] = [0, 0, crop.width, crop.height];
+  const rec = await runParseqOnCrop('parseq100', crop.rgba, crop.width, crop.height, fullBox, charset, pageVertical, false);
+  if (rec.rawLength < 98) {
+    return { text: rec.text, confidence: rec.confidence };
+  }
 
-async function handleRecognize(request: Extract<OcrWorkerRequest, { type: 'RECOGNIZE' }>) {
+  // Split extra-long (>= 98 char) lines along their reading axis:
+  // horizontal lines split left+right; vertical lines split top+bottom.
+  if (crop.height < crop.width && crop.width >= 2) {
+    const midX = Math.floor(crop.width / 2);
+    const left = await runParseqOnCrop(
+      'parseq100',
+      crop.rgba,
+      crop.width,
+      crop.height,
+      [0, 0, midX, crop.height],
+      charset,
+      pageVertical,
+      false,
+    );
+    const right = await runParseqOnCrop(
+      'parseq100',
+      crop.rgba,
+      crop.width,
+      crop.height,
+      [midX, 0, crop.width, crop.height],
+      charset,
+      pageVertical,
+      false,
+    );
+    return { text: left.text + right.text, confidence: Math.min(left.confidence, right.confidence) };
+  }
+
+  if (crop.height >= crop.width && crop.height >= 2) {
+    const midY = Math.floor(crop.height / 2);
+    const top = await runParseqOnCrop(
+      'parseq100',
+      crop.rgba,
+      crop.width,
+      crop.height,
+      [0, 0, crop.width, midY],
+      charset,
+      pageVertical,
+      false,
+    );
+    const bottom = await runParseqOnCrop(
+      'parseq100',
+      crop.rgba,
+      crop.width,
+      crop.height,
+      [0, midY, crop.width, crop.height],
+      charset,
+      pageVertical,
+      false,
+    );
+    return { text: top.text + bottom.text, confidence: Math.min(top.confidence, bottom.confidence) };
+  }
+
+  return { text: rec.text, confidence: rec.confidence };
+}
+
+async function runStageBatchedPages(
+  taskId: number,
+  pages: Array<{ pageIndex: number; rgbaBuffer: ArrayBuffer; width: number; height: number } | null>,
+  filterRuby: boolean,
+): Promise<OcrPageResult[] | null> {
   const start = performance.now();
   await initPromise;
   if (!configData) throw new Error('OCR config not initialized');
+  const cfg = configData;
 
-  const rgba = new Uint8ClampedArray(request.rgbaBuffer);
-  const { width, height, taskId } = request;
-  if (cancelledTasks.has(taskId)) return;
+  const pageCount = pages.length;
+  if (pageCount === 0) return [];
+  if (cancelledTasks.has(taskId)) return null;
 
-  send({ type: 'PROGRESS', taskId, progress: { stage: 'detect', current: 0, total: 1 } });
-  const deimSession = await getSession('deim');
-  const { width: deimW, height: deimH } = resolveInputDims(deimSession, 800, 800);
-  const prepared = prepareDeimInput(rgba, width, height, deimW, deimH);
-  const imgTensor = new ort.Tensor('float32', prepared.tensor, [1, 3, deimH, deimW]);
-  const sizeTensor = new ort.Tensor('int64', prepared.origTargetSizes, [1, 2]);
-  const feeds: Record<string, ort.Tensor> = {
-    [deimSession.inputNames[0]]: imgTensor,
+  const pageStates: BatchPageState[] = new Array(pageCount);
+  const tierQueues: Record<ParseqTier, QueuedLineCrop[]> = {
+    parseq30: [],
+    parseq50: [],
+    parseq100: [],
   };
-  if (deimSession.inputNames[1]) {
-    feeds[deimSession.inputNames[1]] = sizeTensor;
-  }
 
-  let detections: DeimDetection[] = [];
-  const deimOutputs = await deimSession.run(feeds);
-  imgTensor.dispose();
-  sizeTensor.dispose();
+  let totalLines = 0;
+
   try {
-    detections = parseDeimOutput(readDeimOutputs(deimSession, deimOutputs), {
-      maxWh: prepared.maxWh,
-      origWidth: width,
-      origHeight: height,
-      inputWidth: deimW,
-      inputHeight: deimH,
-      classes: configData.classes,
-    });
+    // Stage 1: DEIM across all pages in the batch (loaded once). Immediately crop line strips
+    // and release full-page RGBA buffers so peak memory stays bounded even for multi-page batches.
+    send({ type: 'PROGRESS', taskId, progress: { stage: 'detect', current: 0, total: pageCount } });
+    for (let p = 0; p < pageCount; p += 1) {
+      if (cancelledTasks.has(taskId)) return null;
+      const page = pages[p];
+      if (!page) continue;
+      const { pageIndex, width, height } = page;
+      let rgba: Uint8ClampedArray | null = new Uint8ClampedArray(page.rgbaBuffer);
+      // Drop the caller's payload reference right away so only `rgba` keeps it alive during DEIM + cropping.
+      pages[p] = null;
+
+      const detections = await runDeimOnPage(rgba, width, height, cfg.classes);
+      if (cancelledTasks.has(taskId)) {
+        rgba = null;
+        return null;
+      }
+
+      const figures = extractFigureBoxes(detections);
+      const regions = recognitionRegions(detections);
+      const pageVertical = detectDeimPageVertical(regions);
+      const printedRubies = extractPrintedRubyBoxes(detections, pageVertical);
+      const inkMask = measureOcrInk({
+        data: rgba as Uint8ClampedArray<ArrayBuffer>,
+        width,
+        height,
+        colorSpace: 'srgb',
+      });
+      const textDetections = regions.filter(det => {
+        if (!isRecognizableRole(det.role)) return false;
+        if (filterRuby && (det.role === 'ruby' || det.role === 'ad')) return false;
+        return true;
+      });
+
+      pageStates[p] = {
+        pageIndex,
+        pageWidth: width,
+        pageHeight: height,
+        figures,
+        printedRubies,
+        inkMask,
+        resultsByIndex: new Array<OcrRawBox | null>(textDetections.length).fill(null),
+      };
+
+      for (let idx = 0; idx < textDetections.length; idx += 1) {
+        const det = textDetections[idx];
+        const crop = extractLineCropRgba(rgba, width, height, det.box, { padBox: true, pageVertical });
+        const tier = routeParseqTier(det.predCharCount);
+        tierQueues[tier].push({
+          pageSlot: p,
+          lineIdx: idx,
+          det: { ...det, vertical: isVerticalOcrCrop(crop.width, crop.height, pageVertical) },
+          crop,
+          pageVertical,
+        });
+      }
+      totalLines += textDetections.length;
+
+      // Release full-page 14MB RGBA buffer immediately after extracting compact line crops.
+      rgba = null;
+      send({ type: 'PROGRESS', taskId, progress: { stage: 'detect', current: p + 1, total: pageCount } });
+    }
+
+    if (lowMemoryMode) {
+      await releaseSession('deim');
+    }
+    if (cancelledTasks.has(taskId)) return null;
+
+    send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: 0, total: totalLines } });
+    let completed = 0;
+
+    const buildBoxWithGlyphLayout = (
+      det: DeimDetection,
+      text: string,
+      confidence: number,
+      crop: LineCropRgba,
+    ): OcrRawBox => {
+      const box = detectionToRawBox(det, text, confidence);
+      if (!box.text.trim()) return box;
+      const [cropX1, cropY1] = crop.box;
+      const localX = Math.max(0, box.x - cropX1);
+      const localY = Math.max(0, box.y - cropY1);
+      const localW = Math.min(box.width, Math.max(0, crop.width - localX));
+      const localH = Math.min(box.height, Math.max(0, crop.height - localY));
+      if (localW <= 0 || localH <= 0) return box;
+      const layout = measureGlyphLayout(
+        {
+          data: crop.rgba as Uint8ClampedArray<ArrayBuffer>,
+          width: crop.width,
+          height: crop.height,
+          colorSpace: 'srgb',
+        },
+        { pageWidth: crop.width, pageHeight: crop.height },
+        { ...box, x: localX, y: localY, width: localW, height: localH },
+      );
+      return layout ? { ...box, ...layout } : box;
+    };
+
+    // Stage 2: PARSeq30 across all queued crops in the batch.
+    if (tierQueues.parseq30.length > 0 && !cancelledTasks.has(taskId)) {
+      for (const item of tierQueues.parseq30) {
+        if (cancelledTasks.has(taskId)) return null;
+        const crop = item.crop;
+        if (!crop) continue;
+        const rec = await runParseqOnCrop(
+          'parseq30',
+          crop.rgba,
+          crop.width,
+          crop.height,
+          [0, 0, crop.width, crop.height],
+          cfg.charset,
+          item.pageVertical,
+          false,
+        );
+        const position = item.det.vertical && rec.rawLength < 25 ? findMissingVerticalMark(crop, rec.text) : null;
+        if (position !== null) item.markCheck = { position, first: rec };
+        if (rec.rawLength >= 25 || item.markCheck) {
+          tierQueues.parseq50.push(item);
+        } else {
+          pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = buildBoxWithGlyphLayout(item.det, rec.text, rec.confidence, crop);
+          item.crop = null;
+          completed += 1;
+          send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
+        }
+      }
+      tierQueues.parseq30.length = 0;
+      if (lowMemoryMode) await releaseSession('parseq30');
+    }
+
+    // Stage 3: PARSeq50 across all queued + cascaded crops in the batch.
+    if (tierQueues.parseq50.length > 0 && !cancelledTasks.has(taskId)) {
+      for (const item of tierQueues.parseq50) {
+        if (cancelledTasks.has(taskId)) return null;
+        const crop = item.crop;
+        if (!crop) continue;
+        const second = await runParseqOnCrop(
+          'parseq50',
+          crop.rgba,
+          crop.width,
+          crop.height,
+          [0, 0, crop.width, crop.height],
+          cfg.charset,
+          item.pageVertical,
+          false,
+        ).catch(error => {
+          // An optional check must never invalidate a successful first reading.
+          if (item.markCheck) return item.markCheck.first;
+          throw error;
+        });
+        const rec = item.markCheck ? verifyVerticalMark(item.markCheck.first, second, item.markCheck.position) : second;
+        if (rec.rawLength >= 45) {
+          tierQueues.parseq100.push(item);
+        } else {
+          pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = buildBoxWithGlyphLayout(item.det, rec.text, rec.confidence, crop);
+          item.crop = null;
+          completed += 1;
+          send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
+        }
+      }
+      tierQueues.parseq50.length = 0;
+      if (lowMemoryMode) await releaseSession('parseq50');
+    }
+
+    // Stage 4: PARSeq100 across all queued + cascaded crops, with horizontal & vertical >= 98 split.
+    if (tierQueues.parseq100.length > 0 && !cancelledTasks.has(taskId)) {
+      for (const item of tierQueues.parseq100) {
+        if (cancelledTasks.has(taskId)) return null;
+        const crop = item.crop;
+        if (!crop) continue;
+        const rec = await runParseq100WithSplit(crop, item.pageVertical, cfg.charset);
+        pageStates[item.pageSlot].resultsByIndex[item.lineIdx] = buildBoxWithGlyphLayout(item.det, rec.text, rec.confidence, crop);
+        item.crop = null;
+        completed += 1;
+        send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
+      }
+      tierQueues.parseq100.length = 0;
+      if (lowMemoryMode) await releaseSession('parseq100');
+    }
+
+    if (cancelledTasks.has(taskId)) return null;
+
+    const totalElapsedMs = Math.round(performance.now() - start);
+    const perPageElapsedMs = Math.round(totalElapsedMs / pageCount);
+    return pageStates.map(state => ({
+      pageIndex: state.pageIndex,
+      recognitionVersion: NDLOCR_RECOGNITION_VERSION,
+      glyphLayoutVersion: OCR_GLYPH_LAYOUT_VERSION,
+      ...(state.inkMask ? { inkMask: state.inkMask } : {}),
+      pageWidth: state.pageWidth,
+      pageHeight: state.pageHeight,
+      boxes: state.resultsByIndex.filter((b): b is OcrRawBox => b !== null && b.text.trim().length > 0),
+      ...(state.printedRubies.length > 0 ? { printedRubies: state.printedRubies } : {}),
+      figures: state.figures,
+      engineUsed: 'ndlocr-lite',
+      elapsedMs: perPageElapsedMs,
+      warnings: [],
+    }));
   } finally {
-    disposeTensors(deimOutputs);
-  }
-
-  if (lowMemoryMode) {
-    await releaseSession('deim');
-  }
-  if (cancelledTasks.has(taskId)) return;
-
-  const textDetections = detections.filter(det => {
-    if (!isRecognizableRole(det.role)) return false;
-    if (request.filterRuby && (det.role === 'ruby' || det.role === 'ad')) return false;
-    return true;
-  });
-
-  const totalLines = textDetections.length;
-  send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: 0, total: totalLines } });
-
-  const resultsByIndex = new Array<OcrRawBox | null>(textDetections.length).fill(null);
-  const tierQueues: Record<ParseqTier, number[]> = { parseq30: [], parseq50: [], parseq100: [] };
-  textDetections.forEach((det, idx) => {
-    tierQueues[routeParseqTier(det.predCharCount)].push(idx);
-  });
-
-  let completed = 0;
-
-  // Cascade sequentially by tier (`30 -> 50 -> 100`) so only one PARSeq session lives in WASM at once.
-  if (tierQueues.parseq30.length > 0 && !cancelledTasks.has(taskId)) {
-    const s30 = await getSession('parseq30');
-    const [tw, th] = TIER_DIMS.parseq30;
-    for (const idx of tierQueues.parseq30) {
-      if (cancelledTasks.has(taskId)) return;
-      const det = textDetections[idx];
-      const rec = await runParseqOnCrop(s30, rgba, width, height, det.box, configData.charset, tw, th);
-      if (rec.rawLength >= 25) {
-        tierQueues.parseq50.push(idx);
-      } else {
-        resultsByIndex[idx] = detectionToRawBox(det, rec.text, rec.confidence);
-        completed += 1;
-        send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
-      }
+    if (lowMemoryMode && activeSessions.size > 0) {
+      await releaseAllSessions();
+    } else if (activeSessions.size > 0) {
+      scheduleIdleRelease();
     }
-    if (lowMemoryMode) await releaseSession('parseq30');
   }
+}
 
-  if (tierQueues.parseq50.length > 0 && !cancelledTasks.has(taskId)) {
-    const s50 = await getSession('parseq50');
-    const [tw, th] = TIER_DIMS.parseq50;
-    for (const idx of tierQueues.parseq50) {
-      if (cancelledTasks.has(taskId)) return;
-      const det = textDetections[idx];
-      const rec = await runParseqOnCrop(s50, rgba, width, height, det.box, configData.charset, tw, th);
-      if (rec.rawLength >= 45) {
-        tierQueues.parseq100.push(idx);
-      } else {
-        resultsByIndex[idx] = detectionToRawBox(det, rec.text, rec.confidence);
-        completed += 1;
-        send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
-      }
-    }
-    if (lowMemoryMode) await releaseSession('parseq50');
-  }
-
-  if (tierQueues.parseq100.length > 0 && !cancelledTasks.has(taskId)) {
-    const s100 = await getSession('parseq100');
-    const [tw, th] = TIER_DIMS.parseq100;
-    for (const idx of tierQueues.parseq100) {
-      if (cancelledTasks.has(taskId)) return;
-      const det = textDetections[idx];
-      const rec = await runParseqOnCrop(s100, rgba, width, height, det.box, configData.charset, tw, th);
-      const [x1, y1, x2, y2] = det.box;
-      const boxW = x2 - x1;
-      const boxH = y2 - y1;
-      // Match `ocr.py` >= 98 char horizontal split fallback for extra-long horizontal lines.
-      if (rec.rawLength >= 98 && boxH < boxW) {
-        const midX = Math.floor((x1 + x2) / 2);
-        const left = await runParseqOnCrop(s100, rgba, width, height, [x1, y1, midX, y2], configData.charset, tw, th);
-        const right = await runParseqOnCrop(s100, rgba, width, height, [midX, y1, x2, y2], configData.charset, tw, th);
-        resultsByIndex[idx] = detectionToRawBox(det, left.text + right.text, Math.min(left.confidence, right.confidence));
-      } else {
-        resultsByIndex[idx] = detectionToRawBox(det, rec.text, rec.confidence);
-      }
-      completed += 1;
-      send({ type: 'PROGRESS', taskId, progress: { stage: 'recognize', current: completed, total: totalLines } });
-    }
-    if (lowMemoryMode) await releaseSession('parseq100');
-  }
-
-  if (cancelledTasks.has(taskId)) return;
-  scheduleIdleRelease();
-
-  const boxes = resultsByIndex.filter((b): b is OcrRawBox => b !== null && b.text.trim().length > 0);
+async function handleRecognize(request: Extract<OcrWorkerRequest, { type: 'RECOGNIZE' }>) {
+  const pages: Array<{ pageIndex: number; rgbaBuffer: ArrayBuffer; width: number; height: number } | null> = [
+    {
+      pageIndex: 0,
+      rgbaBuffer: request.rgbaBuffer,
+      width: request.width,
+      height: request.height,
+    },
+  ];
+  // Clear request's buffer reference so GC can reclaim the full-page RGBA right after DEIM.
+  (request as { rgbaBuffer: ArrayBuffer | null }).rgbaBuffer = null;
+  const results = await runStageBatchedPages(request.taskId, pages, request.filterRuby);
+  if (!results || results.length === 0) return;
+  const pageResult = results[0];
   send({
     type: 'RESULT',
-    taskId,
+    taskId: request.taskId,
     result: {
-      pageWidth: width,
-      pageHeight: height,
-      boxes,
-      engineUsed: 'ndlocr-lite',
-      elapsedMs: Math.round(performance.now() - start),
-      warnings: [],
+      recognitionVersion: pageResult.recognitionVersion,
+      glyphLayoutVersion: pageResult.glyphLayoutVersion,
+      ...(pageResult.inkMask ? { inkMask: pageResult.inkMask } : {}),
+      pageWidth: pageResult.pageWidth,
+      pageHeight: pageResult.pageHeight,
+      boxes: pageResult.boxes,
+      ...(pageResult.printedRubies?.length ? { printedRubies: pageResult.printedRubies } : {}),
+      figures: pageResult.figures,
+      engineUsed: pageResult.engineUsed,
+      elapsedMs: pageResult.elapsedMs,
+      warnings: pageResult.warnings,
     },
   });
 }
 
-onmessage = async (event: MessageEvent<OcrWorkerRequest>) => {
-  const req = event.data;
-  if (req.type === 'INIT') {
-    modelBaseUrl = req.modelBaseUrl;
-    lowMemoryMode = req.lowMemory;
-    // Force single-threaded WASM so Chrome 92 / HarmonyOS Chrome 99 never require SharedArrayBuffer/COOP.
-    ort.env.wasm.wasmPaths = req.ortBaseUrl;
-    ort.env.wasm.numThreads = 1;
-    initPromise = (async () => {
-      store = new OcrModelStore();
-      configData = await store.loadConfig(modelBaseUrl);
-    })();
-    try {
-      await initPromise;
-      send({ type: 'READY', status: 'ready' });
-    } catch (error) {
-      send({ type: 'READY', status: 'error', error: error instanceof Error ? error.message : String(error) });
-    }
-    return;
-  }
+async function handleRecognizeBatch(request: Extract<OcrWorkerRequest, { type: 'RECOGNIZE_BATCH' }>) {
+  const pages: Array<{ pageIndex: number; rgbaBuffer: ArrayBuffer; width: number; height: number } | null> =
+    request.pages.slice();
+  // Clear original array so per-page RGBA buffers can be reclaimed immediately after DEIM.
+  request.pages.length = 0;
+  const results = await runStageBatchedPages(request.taskId, pages, request.filterRuby);
+  if (!results) return;
+  send({
+    type: 'BATCH_RESULT',
+    taskId: request.taskId,
+    results,
+  });
+}
 
+onmessage = (event: MessageEvent<OcrWorkerRequest>) => {
+  const req = event.data;
+
+  // CANCEL must be recorded immediately outside the workQueue so an in-flight task observes it ASAP.
   if (req.type === 'CANCEL') {
     cancelledTasks.add(req.taskId);
     return;
   }
 
+  if (req.type === 'INIT') {
+    enqueueWork(async () => {
+      modelBaseUrl = req.modelBaseUrl;
+      ortBaseUrl = req.ortBaseUrl;
+      lowMemoryMode = req.lowMemory;
+      bundledRuntime = Boolean(req.bundled);
+      webgpuDisabled = false;
+      configuredThreads = resolveWasmNumThreads();
+
+      initPromise = (async () => {
+        webgpuSupported = await probeWebGpu();
+        if (webgpuSupported) {
+          try {
+            ort = (await import('onnxruntime-web/webgpu')) as unknown as OrtModule;
+            configureOrtEnv(ort);
+            activeBackend = 'webgpu';
+          } catch {
+            webgpuSupported = false;
+            webgpuDisabled = true;
+            ort = await loadWasmOnlyOrt();
+            activeBackend = resolveWasmBackendKind();
+          }
+        } else {
+          ort = await loadWasmOnlyOrt();
+          activeBackend = resolveWasmBackendKind();
+        }
+        store = new OcrModelStore({ bundled: bundledRuntime });
+        configData = await store.loadConfig(modelBaseUrl);
+      })();
+
+      try {
+        await initPromise;
+        send({
+          type: 'READY',
+          status: 'ready',
+          backend: activeBackend,
+          numThreads: configuredThreads,
+        });
+      } catch (error) {
+        send({
+          type: 'READY',
+          status: 'error',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+    return;
+  }
+
   if (req.type === 'RELEASE') {
-    await releaseAllSessions();
+    enqueueWork(async () => {
+      await releaseAllSessions();
+    });
     return;
   }
 
   if (req.type === 'RECOGNIZE') {
-    try {
-      await handleRecognize(req);
-    } catch (error) {
-      if (!cancelledTasks.has(req.taskId)) {
-        send({
-          type: 'ERROR',
-          taskId: req.taskId,
-          error: error instanceof Error ? error.message : String(error),
-        });
+    enqueueWork(async () => {
+      try {
+        await handleRecognize(req);
+      } catch (error) {
+        if (!cancelledTasks.has(req.taskId)) {
+          send({
+            type: 'ERROR',
+            taskId: req.taskId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        cancelledTasks.delete(req.taskId);
       }
-    } finally {
-      cancelledTasks.delete(req.taskId);
-    }
+    });
+    return;
+  }
+
+  if (req.type === 'RECOGNIZE_BATCH') {
+    enqueueWork(async () => {
+      try {
+        await handleRecognizeBatch(req);
+      } catch (error) {
+        if (!cancelledTasks.has(req.taskId)) {
+          send({
+            type: 'ERROR',
+            taskId: req.taskId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        cancelledTasks.delete(req.taskId);
+      }
+    });
   }
 };

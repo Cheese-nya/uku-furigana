@@ -207,7 +207,7 @@ export const Modal: React.FC<ModalProps> = ({
           </button>
         </header>
         )}
-        <div className="modal-body overflow-y-auto text-[var(--label-2)]">{children}</div>
+        <div className="modal-body overflow-y-auto overflow-x-hidden min-w-0 text-[var(--label-2)]">{children}</div>
         {footer && <footer className="mt-4 flex shrink-0 justify-end gap-3 border-t border-[var(--sep)] pt-4">{footer}</footer>}
       </div>
     </div>

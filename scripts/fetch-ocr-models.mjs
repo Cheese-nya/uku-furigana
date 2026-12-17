@@ -25,7 +25,7 @@ const targetDir = join(root, 'public', 'vendor', 'ndlocr-lite');
 
 const UPSTREAM_BASE =
   process.env.UKU_NDLOCR_BASE_URL ||
-  'https://raw.githubusercontent.com/ndl-lab/ndlocr-lite/master';
+  'https://raw.githubusercontent.com/ndl-lab/ndlocr-lite/1f3adc7af311af1ce4cbbd4d9089f30781d01313';
 
 export const MODEL_FILES = [
   {
@@ -33,24 +33,28 @@ export const MODEL_FILES = [
     name: 'deim-s-1024x1024-261124.onnx',
     remotePath: 'src/model/deim-s-1024x1024-261124.onnx',
     size: 40280965,
+    sha256: 'f9a41c8453dd687f370bee199fd6d47ecf583cc14f1d839a0b416db39b356e8c',
   },
   {
     key: 'parseq30',
     name: 'parseq-ndl-24x256-30-tiny-499epoch-261124.onnx',
     remotePath: 'src/model/parseq-ndl-24x256-30-tiny-499epoch-261124.onnx',
     size: 36738502,
+    sha256: '063ec5b3201bce79d56c3ad73b5726cf76ec6a82f42e11a89466ae683755296c',
   },
   {
     key: 'parseq50',
     name: 'parseq-ndl-24x384-50-tiny-278epoch-261124.onnx',
     remotePath: 'src/model/parseq-ndl-24x384-50-tiny-278epoch-261124.onnx',
     size: 37808553,
+    sha256: 'd3dd9e7733aeff5c9f50687c7da6e8d01915a0bf07cfbefe1d9ac58241c61471',
   },
   {
     key: 'parseq100',
     name: 'parseq-ndl-24x768-100-tiny-153epoch-261124.onnx',
     remotePath: 'src/model/parseq-ndl-24x768-100-tiny-153epoch-261124.onnx',
     size: 42588187,
+    sha256: '06462b0dbd5b0b8508545c8c3d485cf20dbf4ffa652fe145e69c9e7457080602',
   },
 ];
 
@@ -111,7 +115,7 @@ function parseNdlMojiYaml(source) {
   throw new Error('Could not locate charset_train in NDLmoji.yaml');
 }
 
-async function downloadFile(url, destPath, expectedSize) {
+async function downloadFile(url, destPath, expectedSize, expectedSha256) {
   const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
@@ -120,21 +124,28 @@ async function downloadFile(url, destPath, expectedSize) {
   if (expectedSize !== undefined && bytes.byteLength !== expectedSize) {
     throw new Error(`Size mismatch for ${url}: expected ${expectedSize}, got ${bytes.byteLength}`);
   }
+  if (expectedSha256 && sha256(bytes) !== expectedSha256) {
+    throw new Error(`SHA-256 mismatch for ${url}`);
+  }
   writeFileSync(destPath, bytes);
   return bytes;
 }
 
-async function ensureCachedFile(remotePath, cacheName, expectedSize) {
+async function ensureCachedFile(remotePath, cacheName, expectedSize, expectedSha256) {
   const cachedPath = join(cacheDir, cacheName);
   if (existsSync(cachedPath)) {
     const stats = statSync(cachedPath);
     if (expectedSize === undefined || stats.size === expectedSize) {
-      return readFileSync(cachedPath);
+      const cached = readFileSync(cachedPath);
+      if (!expectedSha256 || sha256(cached) === expectedSha256) {
+        return cached;
+      }
+      console.warn(`==> SHA-256 mismatch in cached ${cacheName}; re-downloading...`);
     }
   }
   const url = `${UPSTREAM_BASE}/${remotePath}`;
   console.log(`==> Downloading ${cacheName}...`);
-  return downloadFile(url, cachedPath, expectedSize);
+  return downloadFile(url, cachedPath, expectedSize, expectedSha256);
 }
 
 export async function syncOcrModels() {
@@ -166,13 +177,17 @@ export async function syncOcrModels() {
   };
 
   for (const entry of MODEL_FILES) {
-    const cachedBytes = await ensureCachedFile(entry.remotePath, entry.name, entry.size);
+    const cachedBytes = await ensureCachedFile(entry.remotePath, entry.name, entry.size, entry.sha256);
+    const actualSha = sha256(cachedBytes);
+    if (entry.sha256 && actualSha !== entry.sha256) {
+      throw new Error(`SHA-256 verification failed for ${entry.name}: ${actualSha}`);
+    }
     const outPath = join(targetDir, entry.name);
     copyFileSync(join(cacheDir, entry.name), outPath);
     filesManifest[entry.name] = {
       key: entry.key,
       size: cachedBytes.byteLength,
-      sha256: sha256(cachedBytes),
+      sha256: actualSha,
     };
   }
 
