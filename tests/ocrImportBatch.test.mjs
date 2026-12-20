@@ -171,3 +171,28 @@ test('aborting image EPUB pre-recognition releases the open batch and stops rast
   assert.equal(state.canvases.length, 8);
   assert.ok(state.canvases.every(c => c.width === 0 && c.height === 0));
 });
+
+test('single-spine multi-image EPUB reports monotonic intra-spine fractions instead of jumping straight from 0 to 1', async t => {
+  const data = await makeImageEpub([18]);
+  installEpubCanvas(t, async id => nativePage('頁' + id));
+  installGlobals(t, { localStorage: { getItem: () => JSON.stringify({ engine: 'apple-vision' }) } });
+
+  const fractions = [];
+  await prepareEpubOcr(
+    data,
+    new Set(['s0.xhtml']),
+    {},
+    {
+      expectedImages: 18,
+      onFraction: frac => fractions.push(frac),
+    },
+  );
+
+  assert.ok(fractions.length >= 10, `expected smooth intra-spine updates, got ${fractions.length}`);
+  assert.ok(fractions.some(f => f > 0.1 && f < 0.5), 'expected early intermediate progress');
+  assert.ok(fractions.some(f => f >= 0.5 && f < 0.95), 'expected late intermediate progress');
+  assert.equal(fractions.at(-1), 1);
+  for (let i = 1; i < fractions.length; i += 1) {
+    assert.ok(fractions[i] >= fractions[i - 1], `fraction regressed from ${fractions[i - 1]} to ${fractions[i]}`);
+  }
+});

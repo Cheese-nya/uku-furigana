@@ -205,10 +205,18 @@ export function useFuriganaWorker(input: AnnotationInput, options?: UseFuriganaW
     };
   }, [revision, input, runAiReview]);
 
-  const annotate = useCallback((task: AnnotationInput, signal?: AbortSignal) => {
+  const annotate = useCallback((
+    task: AnnotationInput,
+    signal?: AbortSignal,
+    onProgress?: (loadedLines: number) => void,
+  ) => {
     const client = clientRef.current;
     if (!client) return Promise.reject(new Error('注音引擎尚未就绪'));
-    return client.annotate(task, undefined, signal);
+    return client.annotate(
+      task,
+      onProgress ? chunk => onProgress(chunk.offset + chunk.lines.length) : undefined,
+      signal,
+    );
   }, []);
 
   const analyze = useCallback((text: string) => {

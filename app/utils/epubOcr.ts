@@ -1,9 +1,16 @@
-import type { ImportedBook, ImportOptions } from './bookAssets';
+import { createPaintYielder, type ImportedBook, type ImportOptions } from './bookAssets';
 import { openEpubPackage } from './epubPackage';
 import { throwIfAborted } from './importErrors';
 import { recognizeImportBatch } from './ocrService';
 
 const EPUB_OCR_CHUNK_SIZE = 8;
+
+export interface PrepareEpubOcrProgressExtras {
+  /** Known upper bound of OCR target images across candidate spines (e.g. from spine scan). */
+  expectedImages?: number;
+  /** Fine-grained 0..1 fraction across all OCR batches/sub-batches without altering per-spine `options.onProgress`. */
+  onFraction?: (fraction: number, currentSpine: number, totalSpines: number) => void;
+}
 
 export async function rasterizeEpubImage(image: { blobUrl: string }, signal?: AbortSignal): Promise<HTMLCanvasElement> {
   const img = new Image();
@@ -30,10 +37,16 @@ export async function rasterizeEpubImage(image: { blobUrl: string }, signal?: Ab
   }
 }
 
-export async function prepareEpubOcr(data: ArrayBuffer, paths: Set<string>, options: ImportOptions) {
+export async function prepareEpubOcr(
+  data: ArrayBuffer,
+  paths: Set<string>,
+  options: ImportOptions,
+  extras?: PrepareEpubOcrProgressExtras,
+) {
   const pages: NonNullable<ImportedBook['ocrPages']> = [];
   let failed = 0;
   throwIfAborted(options.signal);
+  const maybeYield = createPaintYielder();
   const pkg = await openEpubPackage(data);
   const batch: Array<{
     pageIndex: number;
@@ -52,21 +65,39 @@ export async function prepareEpubOcr(data: ArrayBuffer, paths: Set<string>, opti
     if (total) options.onProgress?.({ stage: 'ocr', current: 0, total });
     let processed = 0;
     let nextPage = 0;
+    let settledImages = 0;
+    let totalEstimate = Math.max(1, extras?.expectedImages ?? total);
+    const reportFraction = (completedEquivalent: number) => {
+      if (!extras?.onFraction || !total) return;
+      const denom = Math.max(totalEstimate, nextPage + failed, 1);
+      const frac = Math.min(1, Math.max(0, completedEquivalent / denom));
+      extras.onFraction(frac, processed, total);
+    };
     const finishSpine = () => {
       processed += 1;
       options.onProgress?.({ stage: 'ocr', current: processed, total });
     };
     const flush = async () => {
       if (!batch.length) return;
-      const results = await recognizeImportBatch(batch, { signal: options.signal });
+      const batchSize = batch.length;
+      const flushBase = settledImages;
+      const results = await recognizeImportBatch(batch, {
+        signal: options.signal,
+        onBatchProgress: extras?.onFraction
+          ? eq => reportFraction(flushBase + 0.12 * batchSize + 0.88 * eq)
+          : undefined,
+      });
       throwIfAborted(options.signal);
+      settledImages += batchSize;
       for (const [i, item] of batch.entries()) {
         const pageResult = results[i];
         if (pageResult) pages.push({ pageKey: item.pageKey, pageResult });
         else failed += 1;
         if (item.endsSpine) finishSpine();
       }
+      reportFraction(settledImages);
       releaseBatch();
+      await maybeYield();
     };
 
     for (const index of candidates) {
@@ -83,6 +114,8 @@ export async function prepareEpubOcr(data: ArrayBuffer, paths: Set<string>, opti
         } catch {
           throwIfAborted(options.signal);
           failed += 1;
+          settledImages += 1;
+          totalEstimate = Math.max(totalEstimate, nextPage + failed);
           continue;
         }
         if (canvas.width <= 64 || canvas.height <= 64) {
@@ -96,6 +129,9 @@ export async function prepareEpubOcr(data: ArrayBuffer, paths: Set<string>, opti
           spineIndex: index,
           endsSpine: false,
         });
+        totalEstimate = Math.max(totalEstimate, nextPage + failed);
+        reportFraction(settledImages + batch.length * 0.12);
+        await maybeYield();
       }
       // This package is private to the importer. The canvases now own all pixels needed by OCR.
       pkg.releaseRenderedAssets();

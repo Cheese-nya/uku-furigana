@@ -26,6 +26,7 @@ import {
 } from './glass/icons';
 import type { ScriptLine } from '../utils/furigana';
 import type { ImportProgress } from '../utils/bookAssets';
+import { importStageText } from '../utils/importPreview';
 import type { BookItem } from '../utils/libraryDatabase';
 import type { Translations } from '../utils/i18n';
 import type { TranslationSettings } from '../utils/translation';
@@ -325,7 +326,7 @@ export function EditorWorkspace(props: EditorWorkspaceProps) {
         />
       </div>
 
-      {isImporting && <p role="status" className="mb-3 text-xs text-[var(--label-2)]">{t.readingScriptProgress}</p>}
+      {isImporting && !props.ocrProgress && <p role="status" className="mb-3 text-xs text-[var(--label-2)]">{t.readingScriptProgress}</p>}
       <ImportErrorNotice message={importError} t={t} onOpenPixivAccount={props.onOpenPixivAccount} />
 
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2">
@@ -438,18 +439,44 @@ function SourceCard({ t, hidden, docTitle, setDocTitle, rawText, setRawText, set
           </button>
         </span>
       </div>
-      {ocrProgress && (
-        <div role="status" className="mx-5 mt-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--fill-2)] px-3 py-1.5 text-xs text-[var(--label-2)]">
-          <span className="truncate">
-            {t.ocrProgressPage
-              .replace('{current}', String(ocrProgress.current))
-              .replace('{total}', String(ocrProgress.total || 1))}
-          </span>
-          <button type="button" className="btn shrink-0 !h-6 !px-2 text-xs" onClick={onCancelOcr}>
-            {t.ocrProgressCancel}
-          </button>
-        </div>
-      )}
+      {ocrProgress && (() => {
+        const pct = typeof ocrProgress.percent === 'number' && Number.isFinite(ocrProgress.percent)
+          ? Math.min(99, Math.max(0, Math.round(ocrProgress.percent)))
+          : ocrProgress.total && ocrProgress.total > 0
+            ? Math.min(99, Math.max(0, Math.round((ocrProgress.current / ocrProgress.total) * 100)))
+            : undefined;
+        const label = ocrProgress.stage === 'ocr' && ocrProgress.total && ocrProgress.total > 0
+          ? t.ocrProgressPage
+              .replace('{current}', String(Math.min(ocrProgress.total, Math.max(1, ocrProgress.current || 1))))
+              .replace('{total}', String(ocrProgress.total))
+          : importStageText(t, ocrProgress.stage);
+        return (
+          <div role="status" className="mx-5 mt-2 flex flex-col gap-1.5 rounded-xl bg-[var(--fill-2)] px-3 py-2 text-xs text-[var(--label-2)]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate">
+                {label}{pct !== undefined ? ` · ${pct}%` : ''}
+              </span>
+              <button type="button" className="btn shrink-0 !h-6 !px-2 text-xs" onClick={onCancelOcr}>
+                {t.ocrProgressCancel}
+              </button>
+            </div>
+            {pct !== undefined && (
+              <span
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={pct}
+                className="block h-1 w-full overflow-hidden rounded-full bg-[var(--fill)]"
+              >
+                <i
+                  className="block h-full rounded-full bg-[var(--label)] transition-[width] duration-150"
+                  style={{ width: `${pct}%` }}
+                />
+              </span>
+            )}
+          </div>
+        );
+      })()}
       <input
         type="text"
         value={docTitle}

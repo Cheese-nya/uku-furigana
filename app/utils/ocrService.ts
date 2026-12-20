@@ -211,6 +211,8 @@ export interface RecognizePagesOptions {
   chunkSize?: number;
   onPageDone?: (pageIndex: number, result: OcrPageResult) => void;
   onProgress?: (progress: { completed: number; total: number }) => void;
+  /** Fractional page-equivalent progress (`0..items.length`), including NDLOCR sub-batch detect/recognize progress. */
+  onBatchProgress?: (completedEquivalent: number) => void;
 }
 
 /**
@@ -231,11 +233,21 @@ export async function recognizePagesWithService(
   const total = items.length;
   const results = new Array<OcrPageResult | undefined>(total);
   let completed = 0;
+  let reportedEquivalent = 0;
+
+  const emitEquivalent = (value: number) => {
+    if (!options.onBatchProgress) return;
+    const clamped = Math.min(total, Math.max(reportedEquivalent, value));
+    if (clamped <= reportedEquivalent) return;
+    reportedEquivalent = clamped;
+    options.onBatchProgress(reportedEquivalent);
+  };
 
   const recordDone = (slot: number, pageIndex: number, res: OcrPageResult) => {
     const withIndex: OcrPageResult = { ...res, pageIndex };
     results[slot] = withIndex;
     completed += 1;
+    emitEquivalent(completed);
     options.onPageDone?.(pageIndex, withIndex);
     options.onProgress?.({ completed, total });
   };
@@ -250,6 +262,7 @@ export async function recognizePagesWithService(
     for (let offset = 0; offset < slots.length; offset += chunkSize) {
       throwIfAborted(options.signal);
       const chunkSlots = slots.slice(offset, offset + chunkSize);
+      const chunkBaseCompleted = completed;
       const batchInputs = chunkSlots.map(slot => {
         const item = items[slot];
         const { rgba, width, height } = readCanvasRgba(item.canvas);
@@ -265,6 +278,16 @@ export async function recognizePagesWithService(
         filterRuby,
         signal: options.signal,
         transfer: true,
+        onProgress: options.onBatchProgress
+          ? progress => {
+              const denom = Math.max(1, progress.total ?? (progress.stage === 'detect' ? chunkSlots.length : 1));
+              const ratio = Math.min(1, Math.max(0, progress.current / denom));
+              const chunkFraction = progress.stage === 'recognize'
+                ? 0.35 + 0.63 * ratio
+                : 0.35 * ratio;
+              emitEquivalent(chunkBaseCompleted + chunkSlots.length * chunkFraction);
+            }
+          : undefined,
       });
 
       for (let i = 0; i < chunkSlots.length; i += 1) {
@@ -344,7 +367,7 @@ export async function recognizePagesWithService(
 /** Preserve finished pages across a batch failure. Import batches use distinct source page indices. */
 export async function recognizeImportBatch(
   items: readonly RecognizePagesItem[],
-  options: Pick<RecognizePagesOptions, 'signal' | 'engine' | 'filterRuby' | 'chunkSize'> & {
+  options: Pick<RecognizePagesOptions, 'signal' | 'engine' | 'filterRuby' | 'chunkSize' | 'onBatchProgress'> & {
     onPageSettled?: (pageIndex: number) => void;
     requireSuccess?: boolean;
   } = {},

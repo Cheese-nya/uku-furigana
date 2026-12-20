@@ -269,3 +269,86 @@ test('useImportQueue reports smooth per-page OCR progress (200ms throttle) while
     harness.unmount();
   }
 });
+
+test('useImportQueue honors explicit whole-import percent (< 100%) and forwards sub-batch OCR percent updates', async () => {
+  const origDateNow = Date.now;
+  let fakeNow = 5000;
+  Date.now = () => fakeNow;
+  const emitted = [];
+
+  try {
+    const queue = harness.mount('useImportQueue', {
+      parse: async (file, opts) => {
+        // Pass 1 reaches current===total (200/200) at explicit 25% instead of 100%!
+        opts?.onProgress?.({ stage: 'text', current: 1, total: 200, percent: 6 });
+        opts?.onProgress?.({ stage: 'text', current: 200, total: 200, percent: 25 });
+        // NDLOCR sub-batch advances percent while current stays 0 inside an 8-page chunk.
+        fakeNow += 250;
+        opts?.onProgress?.({ stage: 'ocr', current: 0, total: 8, percent: 26 });
+        fakeNow += 250;
+        opts?.onProgress?.({ stage: 'ocr', current: 0, total: 8, percent: 42 });
+        fakeNow += 250;
+        opts?.onProgress?.({ stage: 'ocr', current: 0, total: 8, percent: 68 });
+        fakeNow += 250;
+        opts?.onProgress?.({ stage: 'ocr', current: 8, total: 8, percent: 92 });
+        opts?.onProgress?.({ stage: 'chapters', current: 1, total: 1, percent: 94 });
+        opts?.onProgress?.({ stage: 'done', current: 1, total: 1, percent: 96 });
+        return {
+          title: file.name,
+          content: '本文',
+          format: 'pdf',
+          category: 'novel',
+          sourceOverrides: [],
+          srtCues: [],
+          images: [],
+          warnings: [],
+        };
+      },
+      fingerprint: async () => 'sha256:explicit-pct',
+      findDuplicate: () => null,
+      buildPreview: (file, parsed) => ({
+        fileName: file.name,
+        fileSize: file.size,
+        format: parsed.format,
+        title: parsed.title,
+        author: '',
+        category: parsed.category,
+        folderId: null,
+        description: '',
+        language: '',
+        publisher: '',
+        publishedAt: '',
+        series: '',
+        seriesIndex: '',
+        identifier: '',
+        stats: { characters: 2, lines: 1, chapters: 0, images: 0, rubies: 0, pages: 8 },
+        chapters: [],
+        sampleLines: ['本文'],
+        warnings: [],
+        duplicate: null,
+      }),
+      commit: async () => ({ id: 'b2' }),
+      onProgress: p => emitted.push(`${p.stage}:${p.percent}`),
+    });
+
+    queue.enqueue([new File(['pdf'], 'batch8.pdf')]);
+    await new Promise(r => setTimeout(r, 20));
+    harness.latest().cancel();
+    await new Promise(r => setTimeout(r, 10));
+
+    assert.deepEqual(emitted, [
+      'text:6',
+      'text:25',
+      'ocr:26',
+      'ocr:42',
+      'ocr:68',
+      'ocr:92',
+      'chapters:94',
+      'done:96',
+    ]);
+    assert.ok(emitted.every(entry => !entry.endsWith(':100')));
+  } finally {
+    Date.now = origDateNow;
+    harness.unmount();
+  }
+});

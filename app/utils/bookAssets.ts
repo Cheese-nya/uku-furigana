@@ -79,6 +79,27 @@ export interface ImportProgress {
   stage: ImportStage;
   current: number;
   total?: number;
+  /** Whole-import completion percentage (0–99 while parsing, never 100 before commit completes). */
+  percent?: number;
+}
+
+/**
+ * Browser-only macrotask yielder so synchronous/microtask-heavy parser loops (JSZip, DOMParser,
+ * cached pdf.js pages, canvas rendering) let React and the browser paint intermediate progress frames.
+ * Zero-overhead no-op in Node test environments.
+ */
+export function createPaintYielder(intervalMs = 24): (force?: boolean) => Promise<void> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return async () => {};
+  }
+  const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  let lastYield = now();
+  return async (force = false) => {
+    const current = now();
+    if (!force && current - lastYield < intervalMs) return;
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    lastYield = now();
+  };
 }
 
 export interface OcrPageInput {

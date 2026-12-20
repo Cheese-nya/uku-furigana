@@ -78,6 +78,7 @@ interface LastProgressEntry {
   bucket: string;
   current: number;
   total?: number;
+  percent?: number;
   timestamp: number;
 }
 
@@ -135,38 +136,47 @@ export function useImportQueue(options: ImportQueueOptions) {
     fileName: string,
     next: ImportProgress,
   ) => {
-    const percent = next.total && next.total > 0
-      ? Math.round(Math.min(1, Math.max(0, next.current / next.total)) * 100)
-      : undefined;
+    const hasExplicitPercent = typeof next.percent === 'number' && Number.isFinite(next.percent);
+    const percent = hasExplicitPercent
+      ? Math.round(Math.min(100, Math.max(0, next.percent!)))
+      : next.total && next.total > 0
+        ? Math.round(Math.min(1, Math.max(0, next.current / next.total)) * 100)
+        : undefined;
     const prev = lastProgressRef.current.get(id);
     const now = Date.now();
 
     if (next.stage === 'ocr') {
-      // OCR runs seconds per chunk/page; bypass the 5% bucket and update per page (throttled to <= 5Hz)
-      // so 100-300 page scanned PDFs show live page progress.
+      // OCR runs seconds per chunk/page; bypass the 5% bucket and update per page / sub-batch (throttled to <= 5Hz)
+      // so scanned PDFs and image EPUBs show live recognition progress.
       const stageChanged = !prev || prev.stage !== 'ocr';
       const isFinalPage = next.total !== undefined && next.total > 0 && next.current >= next.total;
-      const pageChanged = !prev || prev.current !== next.current || prev.total !== next.total;
+      const pageChanged = !prev
+        || prev.current !== next.current
+        || prev.total !== next.total
+        || prev.percent !== percent;
       if (!stageChanged && !isFinalPage) {
         if (!pageChanged) return;
         if (now - prev.timestamp < OCR_PROGRESS_THROTTLE_MS) return;
       }
       lastProgressRef.current.set(id, {
         stage: next.stage,
-        bucket: `${next.stage}:${next.current}/${next.total ?? ''}`,
+        bucket: `${next.stage}:${next.current}/${next.total ?? ''}:${percent ?? ''}`,
         current: next.current,
         total: next.total,
+        percent,
         timestamp: now,
       });
     } else {
-      // A 1000-page PDF reports every page; render at most once per 5% per stage.
-      const bucket = `${next.stage}:${percent === undefined ? '' : Math.floor(percent / 5)}`;
+      // Explicit whole-import percent steps smoothly every 2%; raw stage-only callers keep the 5% bucket.
+      const bucketStep = hasExplicitPercent ? 2 : 5;
+      const bucket = `${next.stage}:${percent === undefined ? '' : Math.floor(percent / bucketStep)}`;
       if (prev && prev.stage === next.stage && prev.bucket === bucket) return;
       lastProgressRef.current.set(id, {
         stage: next.stage,
         bucket,
         current: next.current,
         total: next.total,
+        percent,
         timestamp: now,
       });
     }
