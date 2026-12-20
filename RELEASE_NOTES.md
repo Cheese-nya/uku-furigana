@@ -1,3 +1,15 @@
+# 🎏 浮く Uku Furigana V1.9.0-rc.7 发布说明 (Release Notes)
+
+## 导入与批处理进度条修复
+- **全流程单调进度（不再提前卡在 100%）**：PDF、EPUB、图片导入及批处理导出改为按整次导入阶段推进单调百分比（解析期上限 `96%`，写库落盘推进 `97% → 98% → 99%`），并修复 EPUB 插图提取与 PDF 候选插图提取误报 `N/N (100%)` 的问题；`done` 提示文案改为「收尾整理」。
+- **OCR 子批次进度与界面反馈**：接入 NDLOCR 检测/识别子批次与纯图 EPUB 单 spine 多图进度回调，浏览器解析循环适时让出主线程渲染中间帧；工作台导入条与全局进度 Toast 新增可视化进度条，批处理 ZIP 任务在真正保存完成后才标记 `100%`。
+
+## English
+- **Monotonic Whole-Import Progress (No Premature 100%)**: Switched PDF, EPUB, image import, and batch export pipelines to monotonic whole-import percentages (capped at `96%` during parsing and advancing `97% → 98% → 99%` through library commit). Fixed misleading `N/N (100%)` totals during EPUB/PDF image extraction and renamed the parser `done` stage label to `Finalizing`.
+- **Sub-Batch OCR Progress & UI Feedback**: Added NDLOCR detect/recognize sub-batch and single-spine multi-image EPUB fraction callbacks with browser paint yields; added visual progress bars to the Workbench import banner and global progress toast, and deferred ZIP batch items from showing `100%` until saving succeeds.
+
+---
+
 # 🎏 浮く Uku Furigana V1.9.0-rc.6 发布说明 (Release Notes)
 
 ## 原图嵌字与密排优化
