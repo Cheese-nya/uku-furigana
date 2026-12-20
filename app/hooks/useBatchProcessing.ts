@@ -169,6 +169,7 @@ export function useBatchProcessing({
     const zipOutputs: Array<{ filename: string; blob: Blob }> = [];
     let finalSaveOutput: { filename: string; blob: Blob } | null = null;
     const zipItemIds = new Set<string>();
+    const zipLineCounts = new Map<string, number>();
     let batchDatabase = database;
     let librarySnapshot = libraryDbRef.current;
     let libraryWritten = false;
@@ -179,9 +180,18 @@ export function useBatchProcessing({
         break;
       }
       const item = batchFiles[i];
+      let itemHighWater = 2;
+      const updateItemProgress = (targetPct: number) => {
+        const clamped = Math.min(99, Math.max(itemHighWater, Math.round(targetPct)));
+        if (clamped === itemHighWater) return;
+        itemHighWater = clamped;
+        setBatchFiles(prev =>
+          prev.map(f => (f.id === item.id && f.status === 'processing' ? { ...f, progress: itemHighWater } : f)),
+        );
+      };
 
       setBatchFiles(prev =>
-        prev.map(f => f.id === item.id ? { ...f, status: 'processing', progress: 30, error: undefined } : f)
+        prev.map(f => f.id === item.id ? { ...f, status: 'processing', progress: itemHighWater, error: undefined } : f)
       );
 
       try {
@@ -221,10 +231,12 @@ export function useBatchProcessing({
               signal: controller.signal,
               ocr: format === 'pdf' || format === 'image' ? 'force' : 'auto',
               onProgress: progress => {
-                if (progress.stage === 'ocr' && progress.total && progress.total > 0) {
-                  const pct = Math.min(60, Math.max(5, Math.round((progress.current / progress.total) * 60)));
-                  setBatchFiles(prev => prev.map(f => f.id === item.id ? { ...f, progress: pct } : f));
-                }
+                const rawRatio = typeof progress.percent === 'number' && Number.isFinite(progress.percent)
+                  ? progress.percent / 100
+                  : progress.total && progress.total > 0
+                    ? progress.current / progress.total
+                    : 0;
+                updateItemProgress(2 + Math.min(1, Math.max(0, rawRatio)) * 43);
               },
             });
             textContent = withoutImageLines(parsed.content);
@@ -235,11 +247,13 @@ export function useBatchProcessing({
             exportAuthor = parsed.author;
             parsedBookMeta = { title: parsed.title, author: parsed.author, category: parsed.category, chapters: parsed.chapters };
           } else if (format === 'docx') {
+            updateItemProgress(12);
             const arrayBuffer = await item.file.arrayBuffer();
             const imported = await importDocx(arrayBuffer);
             textContent = imported.text;
             importedOverrides = imported.overrides;
           } else {
+            updateItemProgress(12);
             // Same text import as the editor: inline 漢字(かな) readings become source overrides.
             const imported = importTextScript(item.name, await item.file.text());
             if (item.name.toLowerCase().endsWith('.srt') && !imported.cues.length) throw new Error('未找到有效的 SRT 时间轴');
@@ -248,6 +262,7 @@ export function useBatchProcessing({
             importedCues = imported.cues;
           }
         }
+        updateItemProgress(45);
         const cleanedFileName = cleanScriptTitle(item.name.replace(/\.[^/.]+$/, ''));
         const itemTitle = item.bookId
           ? (libraryBook?.title || cleanedFileName)
@@ -256,9 +271,20 @@ export function useBatchProcessing({
         const resolved = resolveScript(batchDatabase, itemTitle, textContent, fingerprint);
         batchDatabase = resolved.database;
         setDatabase(previous => resolveScript(previous, itemTitle, textContent, fingerprint, resolved.scriptId).database);
-        const parsedLines = await annotate({ text: textContent, rubyType, glossary: glossaryEntries,
-          sourceOverrides: importedOverrides, overrides: batchDatabase.scripts[resolved.scriptId].overrides,
-          learned: batchDatabase.scripts[resolved.scriptId]?.learned || [] }, controller.signal);
+        const totalTextLines = Math.max(1, textContent.split('\n').length);
+        const parsedLines = await annotate(
+          {
+            text: textContent,
+            rubyType,
+            glossary: glossaryEntries,
+            sourceOverrides: importedOverrides,
+            overrides: batchDatabase.scripts[resolved.scriptId].overrides,
+            learned: batchDatabase.scripts[resolved.scriptId]?.learned || [],
+          },
+          controller.signal,
+          loaded => updateItemProgress(45 + Math.min(1, loaded / totalTextLines) * 25),
+        );
+        updateItemProgress(70);
 
         let translations: (string | undefined)[] | undefined;
         if (exportTranslationPrefs.enabled) {
@@ -270,14 +296,12 @@ export function useBatchProcessing({
             glossary: glossaryEntries.map(g => ({ surface: g.surface, reading: g.reading })),
             signal: controller.signal,
             onProgress: ({ done, total }) => {
-              const pct = 30 + Math.round((done / Math.max(1, total)) * 45);
-              setBatchFiles(prev =>
-                prev.map(f => f.id === item.id ? { ...f, progress: pct } : f)
-              );
+              updateItemProgress(70 + (done / Math.max(1, total)) * 14);
             },
           });
           translations = res.translations;
         }
+        updateItemProgress(85);
 
         // Generate output based on target format
         let outputBlob: Blob;
@@ -295,11 +319,7 @@ export function useBatchProcessing({
           outputBlob = new Blob([textOutput], { type: mime });
         }
 
-        setBatchFiles(prev =>
-          prev.map(f => f.id === item.id ? { ...f, progress: 80 } : f)
-        );
-
-        await new Promise(r => setTimeout(r, 200));
+        updateItemProgress(93);
 
         const outExt = format;
         const outName = `${cleanScriptTitle(itemTitle) || 'japanese_script'}.${outExt}`;
@@ -350,8 +370,9 @@ export function useBatchProcessing({
         } else {
           zipOutputs.push({ filename: outName, blob: outputBlob });
           zipItemIds.add(item.id);
+          zipLineCounts.set(item.id, parsedLines.length);
           setBatchFiles(prev =>
-            prev.map(f => f.id === item.id ? { ...f, status: 'done', progress: 100, lineCount: parsedLines.length } : f)
+            prev.map(f => f.id === item.id ? { ...f, status: 'processing', progress: 97, lineCount: parsedLines.length } : f)
           );
           exportedNames.push(outName);
           successCount++;
@@ -399,6 +420,12 @@ export function useBatchProcessing({
             dropZippedNames();
             setBatchFiles(prev =>
               prev.map(f => zipItemIds.has(f.id) ? { ...f, status: 'pending', progress: 0 } : f)
+            );
+          } else {
+            setBatchFiles(prev =>
+              prev.map(f => zipItemIds.has(f.id)
+                ? { ...f, status: 'done', progress: 100, lineCount: zipLineCounts.get(f.id) ?? f.lineCount }
+                : f)
             );
           }
         } catch (error) {

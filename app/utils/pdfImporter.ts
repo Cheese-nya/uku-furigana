@@ -1,5 +1,6 @@
 import {
   ScannedPdfError,
+  createPaintYielder,
   imageLine,
   type ImportOptions,
   type ImportProgress,
@@ -882,12 +883,20 @@ async function readPdfPageLabels(doc: PdfDocumentLike): Promise<string[] | undef
   return undefined;
 }
 
+interface PdfProgressTracker {
+  emit: (progress: ImportProgress, targetPercent?: number) => void;
+  getPercent: () => number;
+  maybeYield: (force?: boolean) => Promise<void>;
+}
+
 async function renderPdfCover(
   firstPage: PdfPageLike | null,
   options: PdfImportOptions,
+  tracker: PdfProgressTracker,
 ): Promise<EncodedImage | undefined> {
   if (!firstPage) return undefined;
-  report(options, { stage: 'cover', current: 1, total: 1 });
+  tracker.emit({ stage: 'cover', current: 1, total: 1 }, 93);
+  await tracker.maybeYield(true);
   try {
     const encoder = options.renderCover ?? defaultCoverEncoder;
     const rendered = await encoder(firstPage);
@@ -911,6 +920,7 @@ async function ocrScannedPdf(
   pageSizes: Map<number, { width: number; height: number }>,
   options: PdfImportOptions,
   filterRuby: boolean,
+  tracker: PdfProgressTracker,
 ): Promise<PdfImportedBook> {
   const pageResults: OcrPageResult[] = new Array(doc.numPages);
   const ocrPages: Array<{ pageKey: string; pageResult: OcrPageResult }> = [];
@@ -923,6 +933,8 @@ async function ocrScannedPdf(
   let recognizedPagesCount = 0;
   let pagesFailed = 0;
   let firstPageCleaned = false;
+  const ocrStart = Math.min(88, Math.max(15, tracker.getPercent()));
+  const ocrSpan = Math.max(4, 92 - ocrStart);
 
   // Honor explicit cover test seam upfront; otherwise reuse page 1's OCR canvas so page 1 isn't rendered twice.
   throwIfAborted(options.signal);
@@ -940,7 +952,10 @@ async function ocrScannedPdf(
       for (let pageNum = 1; pageNum <= doc.numPages; pageNum += 1) {
         throwIfAborted(options.signal);
         const pageIndex = pageNum - 1;
-        report(options, { stage: 'ocr', current: pageNum, total: doc.numPages });
+        tracker.emit(
+          { stage: 'ocr', current: pageNum, total: doc.numPages },
+          ocrStart + ((pageNum - 0.5) / Math.max(1, doc.numPages)) * ocrSpan,
+        );
         const page = pageNum === 1 && firstPage ? firstPage : await doc.getPage(pageNum);
         const size = pageSizes.get(pageIndex) ?? readPageSize(page) ?? undefined;
         let rendered: { width: number; height: number; canvas?: HTMLCanvasElement } | null = null;
@@ -987,7 +1002,8 @@ async function ocrScannedPdf(
     } else {
       let completedPages = 0;
       if (doc.numPages > 0) {
-        report(options, { stage: 'ocr', current: 0, total: doc.numPages });
+        tracker.emit({ stage: 'ocr', current: 0, total: doc.numPages }, ocrStart);
+        await tracker.maybeYield(true);
       }
       for (let chunkStart = 0; chunkStart < doc.numPages; chunkStart += OCR_BATCH_CHUNK_SIZE) {
         throwIfAborted(options.signal);
@@ -1014,13 +1030,22 @@ async function ocrScannedPdf(
                 width: rendered.width,
                 height: rendered.height,
               });
+              const rasterEquivalent = completedPages + chunkEntries.length * 0.14;
+              tracker.emit(
+                { stage: 'ocr', current: completedPages, total: doc.numPages },
+                ocrStart + (rasterEquivalent / Math.max(1, doc.numPages)) * ocrSpan,
+              );
+              await tracker.maybeYield();
             } catch (error) {
               if (error instanceof ImportError && error.code === 'cancelled') throw error;
               if (options.signal?.aborted) throw new ImportError('cancelled', 'Import cancelled');
               pagesFailed += 1;
               pageResults[pageIndex] = emptyPdfOcrPageResult(pageIndex);
               completedPages += 1;
-              report(options, { stage: 'ocr', current: completedPages, total: doc.numPages });
+              tracker.emit(
+                { stage: 'ocr', current: completedPages, total: doc.numPages },
+                ocrStart + (completedPages / Math.max(1, doc.numPages)) * ocrSpan,
+              );
             } finally {
               if (page === firstPage) firstPageCleaned = true;
               try {
@@ -1033,13 +1058,25 @@ async function ocrScannedPdf(
 
           if (chunkEntries.length === 0) continue;
 
+          const chunkBaseCompleted = completedPages;
           const chunkResults = await recognizeImportBatch(chunkEntries, {
             signal: options.signal,
             filterRuby,
             chunkSize: OCR_BATCH_CHUNK_SIZE,
+            onBatchProgress: eq => {
+              const effective = chunkBaseCompleted + chunkEntries.length * 0.14 + eq * 0.78;
+              tracker.emit(
+                { stage: 'ocr', current: Math.min(doc.numPages, completedPages), total: doc.numPages },
+                ocrStart + (effective / Math.max(1, doc.numPages)) * ocrSpan,
+              );
+            },
             onPageSettled: () => {
               completedPages += 1;
-              report(options, { stage: 'ocr', current: completedPages, total: doc.numPages });
+              const effective = chunkBaseCompleted + chunkEntries.length * 0.14 + (completedPages - chunkBaseCompleted) * 0.78;
+              tracker.emit(
+                { stage: 'ocr', current: completedPages, total: doc.numPages },
+                ocrStart + (effective / Math.max(1, doc.numPages)) * ocrSpan,
+              );
             },
           });
 
@@ -1064,7 +1101,12 @@ async function ocrScannedPdf(
               bookImages,
               embeddedImages,
             );
+            await tracker.maybeYield();
           }
+          tracker.emit(
+            { stage: 'ocr', current: completedPages, total: doc.numPages },
+            ocrStart + (completedPages / Math.max(1, doc.numPages)) * ocrSpan,
+          );
         } finally {
           for (const entry of chunkEntries) {
             releaseCanvas(entry.canvas);
@@ -1099,7 +1141,8 @@ async function ocrScannedPdf(
   throwIfAborted(options.signal);
   const meta = await readPdfMetadata(doc, fallbackTitle);
 
-  report(options, { stage: 'chapters', current: 1, total: 1 });
+  tracker.emit({ stage: 'chapters', current: 1, total: 1 }, 94);
+  await tracker.maybeYield();
   throwIfAborted(options.signal);
   const outlineChapters = await readPdfOutlineChapters(doc, pageIndex => {
     const start = docResult.pageStarts[pageIndex];
@@ -1120,7 +1163,7 @@ async function ocrScannedPdf(
   if (!cover) warnings.push({ code: 'missing-cover' });
 
   const pageLabels = await readPdfPageLabels(doc);
-  report(options, { stage: 'done', current: 1, total: 1 });
+  tracker.emit({ stage: 'done', current: 1, total: 1 }, 96);
   return {
     title: meta.title,
     author: meta.author,
@@ -1148,7 +1191,21 @@ export async function importPdf(
   loader?: PdfLoader,
   options: PdfImportOptions = {},
 ): Promise<PdfImportedBook> {
-  report(options, { stage: 'reading', current: 0 });
+  const maybeYield = createPaintYielder();
+  let highWaterPercent = 0;
+  const tracker: PdfProgressTracker = {
+    emit(progress, targetPercent) {
+      if (targetPercent !== undefined && Number.isFinite(targetPercent)) {
+        highWaterPercent = Math.max(highWaterPercent, Math.min(96, Math.max(1, Math.round(targetPercent))));
+      }
+      report(options, highWaterPercent > 0 ? { ...progress, percent: highWaterPercent } : progress);
+    },
+    getPercent: () => highWaterPercent,
+    maybeYield,
+  };
+
+  tracker.emit({ stage: 'reading', current: 0 }, 2);
+  await tracker.maybeYield(true);
   throwIfAborted(options.signal);
 
   let doc: PdfDocumentLike;
@@ -1161,6 +1218,8 @@ export async function importPdf(
   } catch (error) {
     throw toImportError(error);
   }
+  tracker.emit({ stage: 'reading', current: 0 }, 6);
+  await tracker.maybeYield();
 
   try {
 
@@ -1180,12 +1239,21 @@ export async function importPdf(
 
   const canRenderCover = Boolean(options.renderCover)
     || (typeof document !== 'undefined');
+  const ocrSettings = loadOcrSettings();
+  const canUseOcr = options.ocr !== 'off'
+    && (options.ocr === 'force' || ocrSettings.autoOcrScannedPdf)
+    && (Boolean(options.recognizePage) || Boolean(options.renderOcrPage) || typeof document !== 'undefined');
+  const pass1End = canUseOcr ? 25 : 50;
 
   // Pass 1: fast text-only probe across all pages (never decodes/encodes images here).
   for (let pageNum = 1; pageNum <= doc.numPages; pageNum += 1) {
     throwIfAborted(options.signal);
     const pageIndex = pageNum - 1;
-    report(options, { stage: 'text', current: pageNum, total: doc.numPages });
+    tracker.emit(
+      { stage: 'text', current: pageNum, total: doc.numPages },
+      6 + (pageNum / Math.max(1, doc.numPages)) * (pass1End - 6),
+    );
+    await tracker.maybeYield();
     const page = await doc.getPage(pageNum);
     if (pageNum === 1) {
       firstPage = page;
@@ -1316,18 +1384,13 @@ export async function importPdf(
     }
   }
 
-  const ocrSettings = loadOcrSettings();
-  const canUseOcr = options.ocr !== 'off'
-    && (options.ocr === 'force' || ocrSettings.autoOcrScannedPdf)
-    && (Boolean(options.recognizePage) || Boolean(options.renderOcrPage) || typeof document !== 'undefined');
-
   const minChars = Math.max(30, doc.numPages * 15);
   // A low book-wide average can hide a real text page among many scans.
   // Entirely image-based books still bypass the operator-list pass.
   const hasTextPage = pageStats.some(stat => stat.pageChars >= 10);
   if (nonWhitespaceCount < minChars && (!canUseOcr || !hasTextPage)) {
     if (canUseOcr) {
-      return await ocrScannedPdf(doc, fileName, firstPage, pageSizes, options, ocrSettings.filterRuby);
+      return await ocrScannedPdf(doc, fileName, firstPage, pageSizes, options, ocrSettings.filterRuby, tracker);
     }
     throw new ScannedPdfError();
   }
@@ -1351,7 +1414,8 @@ export async function importPdf(
   let hasNativeBody = false;
 
   if (canUseOcr) {
-    for (const stat of pageStats) {
+    for (let statIdx = 0; statIdx < pageStats.length; statIdx += 1) {
+      const stat = pageStats[statIdx];
       const { pageIndex, pageChars } = stat;
       // A first page used as a cover can still contain scanned body text.
       const pageViewportSize = pageSizes.get(pageIndex);
@@ -1373,15 +1437,16 @@ export async function importPdf(
         });
         const probe = await probePdfPageScanStatus(page, pageViewportSize, pageCoveragePct, options);
         if (pageChars >= 10 && !probe?.invisibleTranscript) hasNativeBody = true;
-        if (!probe) continue;
-        if (!probe.hasImageOp) {
-          imageFreePages.add(pageIndex);
-        } else if (probe.invisibleTranscript) {
-          ocrTargets.push({ pageIndex, pageViewportSize, mode: 'invisible' });
-        } else if (pageChars < 10) {
-          ocrTargets.push({ pageIndex, pageViewportSize, mode: 'sparse' });
-        } else if (probe.hasUncoveredImage) {
-          ocrTargets.push({ pageIndex, pageViewportSize, mode: 'uncovered' });
+        if (probe) {
+          if (!probe.hasImageOp) {
+            imageFreePages.add(pageIndex);
+          } else if (probe.invisibleTranscript) {
+            ocrTargets.push({ pageIndex, pageViewportSize, mode: 'invisible' });
+          } else if (pageChars < 10) {
+            ocrTargets.push({ pageIndex, pageViewportSize, mode: 'sparse' });
+          } else if (probe.hasUncoveredImage) {
+            ocrTargets.push({ pageIndex, pageViewportSize, mode: 'uncovered' });
+          }
         }
       } finally {
         if (page !== firstPage) {
@@ -1392,11 +1457,16 @@ export async function importPdf(
           }
         }
       }
+      tracker.emit(
+        { stage: 'text', current: pageIndex + 1, total: doc.numPages },
+        25 + ((statIdx + 1) / Math.max(1, pageStats.length)) * 20,
+      );
+      await tracker.maybeYield();
     }
 
     // Never replace a selectable text page just because most other pages are scans.
     if (ocrTargets.length === doc.numPages && ocrTargets.every(target => target.mode !== 'uncovered')) {
-      return await ocrScannedPdf(doc, fileName, firstPage, pageSizes, options, ocrSettings.filterRuby);
+      return await ocrScannedPdf(doc, fileName, firstPage, pageSizes, options, ocrSettings.filterRuby, tracker);
     }
 
     const applyHybridOcrResult = async (target: HybridOcrTarget, result: OcrPageResult) => {
@@ -1472,7 +1542,10 @@ export async function importPdf(
 
     const totalOcrPages = ocrTargets.length;
     if (totalOcrPages > 0) {
-      report(options, { stage: 'ocr', current: 0, total: totalOcrPages });
+      const hybridStart = Math.min(80, Math.max(25, tracker.getPercent()));
+      const hybridSpan = Math.max(4, 84 - hybridStart);
+      tracker.emit({ stage: 'ocr', current: 0, total: totalOcrPages }, hybridStart + 1);
+      await tracker.maybeYield(true);
       let ocrDone = 0;
 
       if (options.recognizePage) {
@@ -1494,7 +1567,10 @@ export async function importPdf(
             hybridOcrFailed += 1;
           } finally {
             ocrDone += 1;
-            report(options, { stage: 'ocr', current: ocrDone, total: totalOcrPages });
+            tracker.emit(
+              { stage: 'ocr', current: ocrDone, total: totalOcrPages },
+              hybridStart + (ocrDone / totalOcrPages) * hybridSpan,
+            );
             if (page !== firstPage) {
               try {
                 page.cleanup?.();
@@ -1520,12 +1596,21 @@ export async function importPdf(
                   throw new ImportError('ocr-failed', 'No canvas available to run OCR on PDF page');
                 }
                 chunkEntries.push({ target, canvas: rendered.canvas });
+                const rasterEquivalent = ocrDone + chunkEntries.length * 0.14;
+                tracker.emit(
+                  { stage: 'ocr', current: ocrDone, total: totalOcrPages },
+                  hybridStart + (rasterEquivalent / totalOcrPages) * hybridSpan,
+                );
+                await tracker.maybeYield();
               } catch (error) {
                 if (error instanceof ImportError && error.code === 'cancelled') throw error;
                 if (options.signal?.aborted) throw new ImportError('cancelled', 'Import cancelled');
                 hybridOcrFailed += 1;
                 ocrDone += 1;
-                report(options, { stage: 'ocr', current: Math.min(totalOcrPages, ocrDone), total: totalOcrPages });
+                tracker.emit(
+                  { stage: 'ocr', current: Math.min(totalOcrPages, ocrDone), total: totalOcrPages },
+                  hybridStart + (Math.min(totalOcrPages, ocrDone) / totalOcrPages) * hybridSpan,
+                );
               } finally {
                 if (page !== firstPage) {
                   try {
@@ -1539,15 +1624,27 @@ export async function importPdf(
 
             if (chunkEntries.length === 0) continue;
 
+            const chunkBaseDone = ocrDone;
             const chunkResults = await recognizeImportBatch(
               chunkEntries.map(entry => ({ pageIndex: entry.target.pageIndex, canvas: entry.canvas })),
               {
                 signal: options.signal,
                 filterRuby: ocrSettings.filterRuby,
                 chunkSize: OCR_BATCH_CHUNK_SIZE,
+                onBatchProgress: eq => {
+                  const effective = chunkBaseDone + chunkEntries.length * 0.14 + eq * 0.82;
+                  tracker.emit(
+                    { stage: 'ocr', current: Math.min(totalOcrPages, ocrDone), total: totalOcrPages },
+                    hybridStart + (effective / totalOcrPages) * hybridSpan,
+                  );
+                },
                 onPageSettled: () => {
                   ocrDone += 1;
-                  report(options, { stage: 'ocr', current: ocrDone, total: totalOcrPages });
+                  const effective = chunkBaseDone + chunkEntries.length * 0.14 + (ocrDone - chunkBaseDone) * 0.82;
+                  tracker.emit(
+                    { stage: 'ocr', current: ocrDone, total: totalOcrPages },
+                    hybridStart + (effective / totalOcrPages) * hybridSpan,
+                  );
                 },
               },
             );
@@ -1566,7 +1663,12 @@ export async function importPdf(
                 if (toImportError(error).code === 'cancelled') throw error;
                 hybridOcrFailed += 1;
               }
+              await tracker.maybeYield();
             }
+            tracker.emit(
+              { stage: 'ocr', current: ocrDone, total: totalOcrPages },
+              hybridStart + (ocrDone / totalOcrPages) * hybridSpan,
+            );
           } finally {
             for (const entry of chunkEntries) {
               releaseCanvas(entry.canvas);
@@ -1577,32 +1679,44 @@ export async function importPdf(
     }
   }
 
-  for (const stat of pageStats) {
-    const { pageIndex, pageChars } = stat;
-    if (pageIndex === 0 && canRenderCover) continue;
-    if (ocrReplacedPages.has(pageIndex) || imageFreePages.has(pageIndex)) continue;
-    const pageViewportSize = pageSizes.get(pageIndex);
-    if (!pageViewportSize) continue;
+  const imageCandidates = pageStats.filter(stat => {
+    const { pageIndex } = stat;
+    if (pageIndex === 0 && canRenderCover) return false;
+    if (ocrReplacedPages.has(pageIndex) || imageFreePages.has(pageIndex)) return false;
+    return pageSizes.has(pageIndex);
+  });
+  if (imageCandidates.length > 0) {
+    const imgStart = tracker.getPercent();
+    const imgSpan = Math.max(2, 88 - imgStart);
+    for (let candIdx = 0; candIdx < imageCandidates.length; candIdx += 1) {
+      const { pageIndex, pageChars } = imageCandidates[candIdx];
+      const pageViewportSize = pageSizes.get(pageIndex);
+      if (!pageViewportSize) continue;
 
-    throwIfAborted(options.signal);
-    const page = pageIndex === 0 && firstPage ? firstPage : await doc.getPage(pageIndex + 1);
-    try {
-      report(options, { stage: 'images', current: pageIndex + 1, total: doc.numPages });
-      const extracted = await extractPageImages(page, pageIndex, pageViewportSize, {
-        signal: options.signal,
-        encodeImage: options.encodeImage,
-        ops: options.ops,
-        pageTextChars: pageChars,
-        seen: seenImages,
-      });
-      extractedImages.push(...extracted.images);
-      imagesFailed += extracted.failed;
-    } finally {
-      if (page !== firstPage) {
-        try {
-          page.cleanup?.();
-        } catch {
-          // Ignore cleanup errors.
+      throwIfAborted(options.signal);
+      const page = pageIndex === 0 && firstPage ? firstPage : await doc.getPage(pageIndex + 1);
+      try {
+        const extracted = await extractPageImages(page, pageIndex, pageViewportSize, {
+          signal: options.signal,
+          encodeImage: options.encodeImage,
+          ops: options.ops,
+          pageTextChars: pageChars,
+          seen: seenImages,
+        });
+        extractedImages.push(...extracted.images);
+        imagesFailed += extracted.failed;
+        tracker.emit(
+          { stage: 'images', current: candIdx + 1, total: imageCandidates.length },
+          imgStart + ((candIdx + 1) / imageCandidates.length) * imgSpan,
+        );
+        await tracker.maybeYield();
+      } finally {
+        if (page !== firstPage) {
+          try {
+            page.cleanup?.();
+          } catch {
+            // Ignore cleanup errors.
+          }
         }
       }
     }
@@ -1841,7 +1955,7 @@ export async function importPdf(
     (ocrTargets.length > 0 || (options.ocr !== 'force' && imageFreePages.size === doc.numPages));
   if (extractedChars < minChars && !preserveNativeText) {
     if (canUseOcr) {
-      return await ocrScannedPdf(doc, fileName, firstPage, pageSizes, options, ocrSettings.filterRuby);
+      return await ocrScannedPdf(doc, fileName, firstPage, pageSizes, options, ocrSettings.filterRuby, tracker);
     }
     throw new ScannedPdfError();
   }
@@ -1857,7 +1971,8 @@ export async function importPdf(
     pageIndex => firstParaStartingOnPage.get(pageIndex) ?? firstParaTouchingPage.get(pageIndex),
   );
 
-  report(options, { stage: 'chapters', current: 1, total: 1 });
+  tracker.emit({ stage: 'chapters', current: 1, total: 1 }, 90);
+  await tracker.maybeYield();
   const warnings: ImportWarning[] = [];
   const chapters = outlineChapters.length > 0
     ? outlineChapters
@@ -1883,7 +1998,7 @@ export async function importPdf(
   // Cover: render page 1. A rendered cover replaces page-1 image extraction, so a full-page cover
   // scan is not stored twice.
   throwIfAborted(options.signal);
-  const cover = await renderPdfCover(firstPage, options);
+  const cover = await renderPdfCover(firstPage, options, tracker);
   if (!cover) warnings.push({ code: 'missing-cover' });
 
   // Image lines use the shared `￼img-N` shape, so ids are renumbered across pages.
@@ -1943,7 +2058,7 @@ export async function importPdf(
     // Page labels are optional.
   }
 
-  report(options, { stage: 'done', current: 1, total: 1 });
+  tracker.emit({ stage: 'done', current: 1, total: 1 }, 96);
   return {
     title,
     author,

@@ -407,7 +407,12 @@ export async function importImagesAsBook(
     for (let i = 0; i < ordered.length; i += 1) {
       throwIfAborted(options.signal);
       const file = ordered[i];
-      options.onProgress?.({ stage: 'ocr', current: i + 1, total: ordered.length });
+      options.onProgress?.({
+        stage: 'ocr',
+        current: i + 1,
+        total: ordered.length,
+        percent: Math.min(94, Math.max(2, Math.round(((i + 0.5) / Math.max(1, ordered.length)) * 94))),
+      });
 
       let canvas: HTMLCanvasElement | null = null;
       try {
@@ -449,7 +454,12 @@ export async function importImagesAsBook(
     }
   } else {
     let completedPages = 0;
-    options.onProgress?.({ stage: 'ocr', current: 0, total: ordered.length });
+    let highWaterPct = 2;
+    const emitImgProgress = (current: number, targetPct: number) => {
+      highWaterPct = Math.max(highWaterPct, Math.min(94, Math.max(2, Math.round(targetPct))));
+      options.onProgress?.({ stage: 'ocr', current, total: ordered.length, percent: highWaterPct });
+    };
+    options.onProgress?.({ stage: 'ocr', current: 0, total: ordered.length, percent: highWaterPct });
 
     for (let chunkStart = 0; chunkStart < ordered.length; chunkStart += OCR_BATCH_CHUNK_SIZE) {
       throwIfAborted(options.signal);
@@ -481,20 +491,24 @@ export async function importImagesAsBook(
             failedPages += 1;
             pages[pageIndex] = emptyOcrPageResult(pageIndex);
             completedPages += 1;
-            options.onProgress?.({ stage: 'ocr', current: completedPages, total: ordered.length });
+            emitImgProgress(completedPages, 2 + (completedPages / Math.max(1, ordered.length)) * 92);
           }
         }
 
         if (chunkEntries.length === 0) continue;
 
+        const chunkBase = completedPages;
         const chunkResults = await recognizeImportBatch(chunkEntries, {
           signal: options.signal,
           filterRuby: settings.filterRuby,
           chunkSize: OCR_BATCH_CHUNK_SIZE,
           requireSuccess: ordered.length === 1,
+          onBatchProgress: eq => {
+            emitImgProgress(completedPages, 2 + ((chunkBase + eq) / Math.max(1, ordered.length)) * 92);
+          },
           onPageSettled: () => {
             completedPages += 1;
-            options.onProgress?.({ stage: 'ocr', current: completedPages, total: ordered.length });
+            emitImgProgress(completedPages, 2 + (completedPages / Math.max(1, ordered.length)) * 92);
           },
         }).catch(error => {
           throwIfAborted(options.signal);
@@ -549,7 +563,7 @@ export async function importImagesAsBook(
   const title = cleanScriptTitle(baseName) || 'Untitled';
   const pageLabels = ordered.map((_, idx) => String(idx + 1));
 
-  options.onProgress?.({ stage: 'done', current: 1, total: 1 });
+  options.onProgress?.({ stage: 'done', current: 1, total: 1, percent: 96 });
   return {
     title,
     author: '',

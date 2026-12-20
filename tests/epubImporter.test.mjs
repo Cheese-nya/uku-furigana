@@ -823,3 +823,57 @@ test('importEpub allows image-only fixed-layout, reflowable, and sole-spine cove
     globalThis.fetch = origFetch;
   }
 });
+
+test('importEpub reports monotonic whole-import percent (< 100%) and true image totals instead of 1/1 (100%) per image', async () => {
+  const png1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const png2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+  const png3 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x04, 0x05, 0x06, 0x07]);
+  const opf = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+  <metadata><dc:title>Illustrated Progress</dc:title></metadata>
+  <manifest>
+    <item id="s1" href="s1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="s2" href="s2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="s3" href="s3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="i1" href="img/1.png" media-type="image/png"/>
+    <item id="i2" href="img/2.png" media-type="image/png"/>
+    <item id="i3" href="img/3.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="s1"/><itemref idref="s2"/><itemref idref="s3"/></spine>
+</package>`;
+  const buf = await buildEpubBuffer({
+    'OEBPS/content.opf': opf,
+    'OEBPS/img/1.png': png1,
+    'OEBPS/img/2.png': png2,
+    'OEBPS/img/3.png': png3,
+    'OEBPS/s1.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="img/1.png"/><p>第一章本文</p></body></html>',
+    'OEBPS/s2.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="img/2.png"/><p>第二章本文</p></body></html>',
+    'OEBPS/s3.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="img/3.png"/><p>第三章本文</p></body></html>',
+  });
+
+  const events = [];
+  const book = await importEpub(buf, 'illustrated.epub', new DOMParser(), {
+    onProgress: p => events.push({ ...p }),
+  });
+
+  assert.equal(book.images.length, 3);
+  let prevPct = 0;
+  for (const ev of events) {
+    assert.equal(typeof ev.percent, 'number', `missing percent on stage ${ev.stage}`);
+    assert.ok(ev.percent >= prevPct, `EPUB percent regressed from ${prevPct} to ${ev.percent} at ${ev.stage}`);
+    assert.ok(ev.percent < 100, `EPUB parser reported premature 100% (${ev.percent}) at ${ev.stage}`);
+    prevPct = ev.percent;
+  }
+  const imageEvents = events.filter(e => e.stage === 'images');
+  assert.deepEqual(
+    imageEvents.map(e => `${e.current}/${e.total}`),
+    ['0/3', '1/3', '2/3', '3/3'],
+    'EPUB image extraction must report true total count instead of N/N (100%) on every image',
+  );
+  // Stages never interleave text -> images -> text -> images.
+  const stageRuns = [];
+  for (const ev of events) {
+    if (stageRuns.at(-1) !== ev.stage) stageRuns.push(ev.stage);
+  }
+  assert.deepEqual(stageRuns, ['reading', 'text', 'images', 'chapters', 'done']);
+});

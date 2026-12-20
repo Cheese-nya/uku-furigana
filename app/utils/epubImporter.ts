@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import {
+  createPaintYielder,
   imageLine,
   type ImportOptions,
   type ImportProgress,
@@ -488,9 +489,21 @@ export async function importEpub(
   parser: DomParserLike = new DOMParser(),
   options: ImportOptions = {},
 ): Promise<ImportedBook> {
-  report(options, { stage: 'reading', current: 0 });
+  const maybeYield = createPaintYielder();
+  let highWaterPercent = 0;
+  const emitProgress = (progress: ImportProgress, targetPercent?: number) => {
+    if (targetPercent !== undefined && Number.isFinite(targetPercent)) {
+      highWaterPercent = Math.max(highWaterPercent, Math.min(96, Math.max(1, Math.round(targetPercent))));
+    }
+    report(options, highWaterPercent > 0 ? { ...progress, percent: highWaterPercent } : progress);
+  };
+
+  emitProgress({ stage: 'reading', current: 0 }, 2);
+  await maybeYield(true);
   throwIfAborted(options.signal);
   const zip = await JSZip.loadAsync(data);
+  emitProgress({ stage: 'reading', current: 0 }, 8);
+  await maybeYield();
 
   const encryptionFile = zip.file('META-INF/encryption.xml');
   if (encryptionFile) {
@@ -693,9 +706,16 @@ export async function importEpub(
   }
 
   const nonNavSpineCount = spineItems.filter(item => !item.properties.includes('nav')).length;
+  const hasManifestImages = [...manifestById.values()].some(
+    item => item.mediaType.startsWith('image/') && item.zipPath !== coverZipPath,
+  );
+  emitProgress({ stage: 'reading', current: 0 }, 12);
+  await maybeYield();
+
   const lines: string[] = [];
   const overrides: RubyOverride[] = [];
   const images: ImportedBookImage[] = [];
+  const pendingImages: Array<{ id: string; mime: string; zipFile: JSZip.JSZipObject }> = [];
   const imageIdByPath = new Map<string, string>();
   const fileStartLine = new Map<string, number>();
   const elementStartLine = new Map<string, number>();
@@ -703,10 +723,16 @@ export async function importEpub(
   let textLineCount = 0;
   let hasVisualSpineItem = false;
   const imageSpines = new Set<string>();
+  let ocrExpectedImageCount = 0;
+  const textStageEnd = hasManifestImages ? 42 : 86;
 
   for (let spineIndex = 0; spineIndex < spineItems.length; spineIndex += 1) {
     throwIfAborted(options.signal);
-    report(options, { stage: 'text', current: spineIndex + 1, total: spineItems.length });
+    emitProgress(
+      { stage: 'text', current: spineIndex + 1, total: spineItems.length },
+      12 + ((spineIndex + 1) / Math.max(1, spineItems.length)) * (textStageEnd - 12),
+    );
+    await maybeYield();
     const spineItem = spineItems[spineIndex];
     // The generated navigation page only repeats the chapter list; reading it as story text is clutter.
     if (spineItem.properties.includes('nav')) continue;
@@ -716,19 +742,19 @@ export async function importEpub(
     if (spineItem.mediaType.startsWith('image/') && spineItem.mediaType !== 'image/svg+xml') {
       hasVisualSpineItem = true;
       imageSpines.add(spineItem.zipPath);
+      ocrExpectedImageCount += 1;
       if (coverZipPath && nonNavSpineCount > 1 && spineItem.zipPath === coverZipPath) {
         continue;
       }
       fileStartLine.set(spineItem.zipPath, lines.length);
       let imgId = imageIdByPath.get(spineItem.zipPath);
       if (!imgId) {
-        imgId = `img-${images.length + 1}`;
+        imgId = `img-${pendingImages.length + 1}`;
         imageIdByPath.set(spineItem.zipPath, imgId);
-        report(options, { stage: 'images', current: images.length + 1, total: images.length + 1 });
-        images.push({
+        pendingImages.push({
           id: imgId,
           mime: spineItem.mediaType || mimeFromExtension(spineItem.zipPath),
-          data: await xhtmlFile.async('uint8array'),
+          zipFile: xhtmlFile,
         });
       }
       lines.push(imageLine(imgId));
@@ -877,6 +903,10 @@ export async function importEpub(
     if (!spineEntries.some(entry => entry.kind === 'text') &&
         (findElements(body, 'img').length || findElements(body, 'image').length)) {
       imageSpines.add(spineItem.zipPath);
+      ocrExpectedImageCount += Math.max(
+        1,
+        findElements(body, 'img').length + findElements(body, 'image').length,
+      );
     }
     if (spineEntries.some(entry => entry.kind === 'image')) {
       hasVisualSpineItem = true;
@@ -917,15 +947,14 @@ export async function importEpub(
         if (!imgId) {
           const imgZipFile = zip.file(entry.zipPath);
           if (!imgZipFile) continue;
-          imgId = `img-${images.length + 1}`;
+          imgId = `img-${pendingImages.length + 1}`;
           imageIdByPath.set(entry.zipPath, imgId);
-          report(options, { stage: 'images', current: images.length + 1, total: images.length + 1 });
           const mime =
             manifestByPath.get(entry.zipPath)?.mediaType || mimeFromExtension(entry.zipPath);
-          images.push({
+          pendingImages.push({
             id: imgId,
             mime,
-            data: await imgZipFile.async('uint8array'),
+            zipFile: imgZipFile,
           });
         }
         lines.push(imageLine(imgId));
@@ -941,14 +970,42 @@ export async function importEpub(
     }
   }
 
-  if (textLineCount === 0 && images.length === 0 && !hasVisualSpineItem) {
+  if (textLineCount === 0 && pendingImages.length === 0 && !hasVisualSpineItem) {
     throw new ImportError('empty-book', 'EPUB has no reading text');
   }
   if (textLineCount === 0 && !fixedLayout) {
     warnings.push({ code: 'low-text' });
   }
 
-  report(options, { stage: 'chapters', current: 1, total: 1 });
+  let willRunEpubOcr = false;
+  if (imageSpines.size && typeof document !== 'undefined' && options.ocr !== 'off') {
+    const { loadOcrSettings } = await import('./ocrSettings');
+    willRunEpubOcr = options.ocr === 'force' || loadOcrSettings().autoOcrScannedPdf;
+  }
+
+  if (pendingImages.length > 0) {
+    const imgStart = highWaterPercent;
+    const imgEnd = willRunEpubOcr ? 54 : 88;
+    emitProgress({ stage: 'images', current: 0, total: pendingImages.length }, imgStart + 1);
+    await maybeYield();
+    for (let i = 0; i < pendingImages.length; i += 1) {
+      throwIfAborted(options.signal);
+      const pending = pendingImages[i];
+      images.push({
+        id: pending.id,
+        mime: pending.mime,
+        data: await pending.zipFile.async('uint8array'),
+      });
+      emitProgress(
+        { stage: 'images', current: i + 1, total: pendingImages.length },
+        imgStart + ((i + 1) / pendingImages.length) * (imgEnd - imgStart),
+      );
+      await maybeYield();
+    }
+  }
+
+  emitProgress({ stage: 'chapters', current: 1, total: 1 }, willRunEpubOcr ? 56 : 92);
+  await maybeYield();
   const tocTargets = await extractTocTargets(zip, parser, manifestById, spineEl);
   const chapters: ImportedChapter[] = [];
 
@@ -983,18 +1040,33 @@ export async function importEpub(
   const defaultWritingMode: 'vertical' | undefined = spineDirAttr === 'rtl' ? 'vertical' : undefined;
 
   let ocrPages: ImportedBook['ocrPages'];
-  if (imageSpines.size && typeof document !== 'undefined' && options.ocr !== 'off') {
-    const { loadOcrSettings } = await import('./ocrSettings');
-    if (options.ocr === 'force' || loadOcrSettings().autoOcrScannedPdf) {
-      const { prepareEpubOcr } = await import('./epubOcr');
-      const result = await prepareEpubOcr(data, imageSpines, options);
-      ocrPages = result.pages;
-      const recognized = ocrPages.filter(entry => entry.pageResult.boxes.length).length;
-      if (recognized) warnings.push({ code: 'ocr-recognized', count: recognized });
-      if (result.failed) warnings.push({ code: 'ocr-pages-failed', count: result.failed });
-    }
+  if (willRunEpubOcr) {
+    emitProgress({ stage: 'ocr', current: 0, total: imageSpines.size }, 58);
+    await maybeYield(true);
+    const { prepareEpubOcr } = await import('./epubOcr');
+    const result = await prepareEpubOcr(
+      data,
+      imageSpines,
+      {
+        ...options,
+        onProgress: progress => {
+          const ratio = progress.total && progress.total > 0 ? progress.current / progress.total : 0;
+          emitProgress(progress, 58 + ratio * 36);
+        },
+      },
+      {
+        expectedImages: Math.max(imageSpines.size, ocrExpectedImageCount),
+        onFraction: (fraction, currentSpine, totalSpines) => {
+          emitProgress({ stage: 'ocr', current: currentSpine, total: totalSpines }, 58 + fraction * 36);
+        },
+      },
+    );
+    ocrPages = result.pages;
+    const recognized = ocrPages.filter(entry => entry.pageResult.boxes.length).length;
+    if (recognized) warnings.push({ code: 'ocr-recognized', count: recognized });
+    if (result.failed) warnings.push({ code: 'ocr-pages-failed', count: result.failed });
   }
-  report(options, { stage: 'done', current: 1, total: 1 });
+  emitProgress({ stage: 'done', current: 1, total: 1 }, 96);
   return {
     title,
     author,

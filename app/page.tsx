@@ -900,7 +900,7 @@ export default function DubbingStudioApp() {
             signal: controller.signal,
             ocr: 'force',
             onProgress: progress => {
-              if (progress.stage === 'ocr') setOcrProgress(progress);
+              setOcrProgress(progress);
             },
           });
           content = withoutImageLines(parsed.content);
@@ -919,7 +919,7 @@ export default function DubbingStudioApp() {
             signal: controller.signal,
             ocr: format === 'pdf' || format === 'image' ? 'force' : 'auto',
             onProgress: progress => {
-              if (progress.stage === 'ocr') setOcrProgress(progress);
+              setOcrProgress(progress);
             },
           });
           content = withoutImageLines(parsed.content);

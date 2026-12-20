@@ -1615,3 +1615,102 @@ test('hybrid PDFs keep real text even when most pages are scans and page one sup
     assert.equal(book.cover.mime, 'image/jpeg');
   }
 });
+
+test('importPdf reports monotonic whole-import percent (< 100%) across Pass 1, Pass 2 scan probe, images, cover, and OCR', async () => {
+  const ops = {
+    save: 1,
+    restore: 2,
+    transform: 3,
+    setTextRenderingMode: 4,
+    showText: 5,
+    paintImageXObject: 6,
+  };
+  const smallImg = { width: 200, height: 220, kind: 1, data: new Uint8Array([1, 2, 3]) };
+  const textEvents = [];
+  const multiPageLoader = {
+    numPages: 6,
+    getPage(n) {
+      return {
+        getViewport: () => ({ width: 600, height: 800 }),
+        getTextContent: () => ({
+          items: [makeItem(`第${n}章の本文テキストが十分な長さで入っています。`, { y: 740 })],
+        }),
+        getOperatorList: async () => (n === 5
+          ? {
+              fnArray: [ops.save, ops.transform, ops.paintImageXObject, ops.restore],
+              argsArray: [[], [[200, 0, 0, 220, 120, 260]], ['Im1'], []],
+            }
+          : { fnArray: [ops.showText], argsArray: [['x']] }),
+        objs: { get: () => smallImg },
+      };
+    },
+    getMetadata: () => ({ info: { Title: 'Monotonic PDF' } }),
+    getOutline: () => null,
+    getPageIndex: () => 0,
+    getDestination: () => null,
+  };
+
+  await importPdf(new ArrayBuffer(8), 'monotonic.pdf', multiPageLoader, {
+    ocr: 'auto',
+    ops,
+    renderOcrPage: async () => null,
+    renderCover: async () => ({ mime: 'image/jpeg', data: new Uint8Array([7]) }),
+    encodeImage: async () => ({ mime: 'image/png', data: new Uint8Array([8]) }),
+    onProgress: p => textEvents.push({ ...p }),
+  });
+
+  assert.ok(textEvents.length >= 10);
+  let prevPct = 0;
+  for (const ev of textEvents) {
+    assert.equal(typeof ev.percent, 'number', `missing percent on stage ${ev.stage}`);
+    assert.ok(ev.percent >= prevPct, `percent regressed from ${prevPct} to ${ev.percent} at ${ev.stage}`);
+    assert.ok(ev.percent < 100, `parser must never report 100% prematurely (got ${ev.percent} at ${ev.stage})`);
+    prevPct = ev.percent;
+  }
+  // Pass 1 finishes <= 25% and Pass 2 operator-list probing advances beyond Pass 1 before images/cover.
+  const textStagePercents = textEvents.filter(e => e.stage === 'text').map(e => e.percent);
+  assert.ok(textStagePercents[0] <= 15);
+  assert.ok(textStagePercents.some(p => p <= 25), 'Pass 1 stays <= 25%');
+  assert.ok(textStagePercents.some(p => p > 25 && p <= 45), 'Pass 2 operator-list probe reports progress > 25%');
+  // Candidate image extraction reports exact candidate total (1 image page), not pageIndex+1/numPages.
+  const imageEvents = textEvents.filter(e => e.stage === 'images');
+  assert.deepEqual(imageEvents.map(e => `${e.current}/${e.total}`), ['1/1']);
+  assert.ok(imageEvents[0].percent < 90);
+
+  // Scanned PDF path also stays strictly monotonic and < 100% through Pass 1 -> OCR -> chapters -> done.
+  const scanEvents = [];
+  const scanLoader = {
+    numPages: 4,
+    getPage() {
+      return {
+        getViewport: () => ({ width: 600, height: 800 }),
+        getTextContent: () => ({ items: [] }),
+      };
+    },
+    getMetadata: () => ({ info: { Title: 'Scanned Monotonic' } }),
+    getOutline: () => null,
+    getPageIndex: () => 0,
+    getDestination: () => null,
+  };
+  await importPdf(new ArrayBuffer(8), 'scanned-monotonic.pdf', scanLoader, {
+    ocr: 'force',
+    onProgress: p => scanEvents.push({ ...p }),
+    recognizePage: async ({ pageIndex }) => ({
+      pageIndex,
+      pageWidth: 600,
+      pageHeight: 800,
+      engineUsed: 'ndlocr-lite',
+      elapsedMs: 5,
+      warnings: [],
+      boxes: [{ x: 40, y: 100, width: 400, height: 28, text: `スキャン本文${pageIndex + 1}`, confidence: 0.95, role: 'main', vertical: false }],
+    }),
+  });
+  let scanPrev = 0;
+  for (const ev of scanEvents) {
+    assert.ok(ev.percent >= scanPrev, `scan percent regressed from ${scanPrev} to ${ev.percent} at ${ev.stage}`);
+    assert.ok(ev.percent < 100, `scan parser reported premature 100% at ${ev.stage}`);
+    scanPrev = ev.percent;
+  }
+  assert.ok(scanEvents.filter(e => e.stage === 'text').every(e => e.percent <= 25));
+  assert.ok(scanEvents.some(e => e.stage === 'ocr' && e.percent > 25 && e.percent <= 92));
+});

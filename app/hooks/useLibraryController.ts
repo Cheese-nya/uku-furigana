@@ -251,6 +251,17 @@ export function useLibraryController({
   const commitParsedImport = async ({
     parsed, file, fingerprint, edit, duplicate, duplicateMode,
   }: ImportCommitArgs): Promise<BookItem> => {
+    const commitName = edit.title.trim() || parsed.title || file?.name || '';
+    const updateCommitToast = (pct: number) => {
+      if (!commitName) return;
+      setImportToast({
+        kind: 'progress',
+        title: fill(t.importingFile, { name: commitName }),
+        detail: `${pct}%`,
+        percent: pct,
+      });
+    };
+    updateCommitToast(97);
     const keepBoth = duplicateMode === 'keep-both' && Boolean(duplicate);
     const generatedId = keepBoth ? `book:${uniqueId()}` : undefined;
     const coverUrl = parsed.cover ? await downscaleCover(parsed.cover).catch(() => undefined) : undefined;
@@ -266,6 +277,7 @@ export function useLibraryController({
     if (!book) throw new Error('Imported book was not written to the library');
     if (duplicateMode === 'merge' && duplicate) await deleteBookAssets(book.bookId);
     if (parsed.images.length) await putBookAssets(book.bookId, parsed.images);
+    updateCommitToast(98);
 
     const sourceBlob = (parsed.format === 'pdf' || parsed.format === 'epub')
       ? (parsed.sourceFile ?? file)
@@ -312,6 +324,7 @@ export function useLibraryController({
     }
 
     // The import is complete only after the source and its library entry can be reopened.
+    updateCommitToast(99);
     libraryDbRef.current = next;
     await saveLibraryWithFallback(next);
     setLibraryDb(next);
@@ -358,6 +371,9 @@ export function useLibraryController({
       });
     },
     onProgress: current => {
+      const displayPercent = current.percent !== undefined
+        ? Math.min(99, Math.max(0, Math.round(current.percent)))
+        : undefined;
       setImportToast({
         kind: 'progress',
         title: fill(t.importPreviewQueueProgress, {
@@ -366,7 +382,7 @@ export function useLibraryController({
           name: current.fileName,
           stage: importStageText(t, current.stage),
         }),
-        ...(current.percent !== undefined ? { detail: `${current.percent}%` } : {}),
+        ...(displayPercent !== undefined ? { detail: `${displayPercent}%`, percent: displayPercent } : {}),
       });
     },
     // The preview/password sheet replaces the progress toast while the queue is paused.
@@ -383,13 +399,13 @@ export function useLibraryController({
         const sorted = sortImageFilesNaturally(list);
         const leadFile = sorted[0];
         registerGroupedImageFiles(leadFile, sorted);
-        setImportToast({ kind: 'progress', title: fill(t.importingFile, { name: `${leadFile.name} (+${sorted.length - 1})` }) });
+        setImportToast({ kind: 'progress', title: fill(t.importingFile, { name: `${leadFile.name} (+${sorted.length - 1})` }), detail: '1%', percent: 1 });
         importQueue.enqueue([leadFile], folderId ?? null);
         return;
       }
     }
     if (list.length === 1) {
-      setImportToast({ kind: 'progress', title: fill(t.importingFile, { name: list[0].name }) });
+      setImportToast({ kind: 'progress', title: fill(t.importingFile, { name: list[0].name }), detail: '1%', percent: 1 });
     }
     importQueue.enqueue(list, folderId ?? null);
   };
