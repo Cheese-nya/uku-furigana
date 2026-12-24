@@ -16,6 +16,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
     date: '2026-12-24',
     items: {
       'zh-CN': [
+        '软件更新改从 GitHub 公开仓库获取最新正式版，下载后校验 SHA-256。',
         'Gemini 现支持 Google 原生 API。在「设置 → 翻译与查词 → 大模型 API」中选择 Gemini，粘贴 Google AI Studio 的 API Key，即可选择模型、测试连接、翻译和校对读音。已有的 Key 和模型设置会保留。',
         'PDF 阅读器固定使用原页版式，修复部分日文竖排文档侧转和振假名错位。扫描页和图片型 EPUB 支持本地 OCR。',
         '「全部导出」新增「按原格式」，可一次打包导出多种文件。导出的 PDF 会重新生成，版式可能与原件不同。',
@@ -24,6 +25,7 @@ export const RELEASE_NOTES: ReleaseNote[] = [
         '新增 Linux 压缩包和 Arch Linux 安装包。',
       ],
       en: [
+        'The updater now checks the public GitHub repository for stable releases and verifies each downloaded package with SHA-256.',
         'Gemini now uses the native Google API. Choose Gemini in Settings → Translation & Lookup → LLM API and enter a Google AI Studio key to select models, test the connection, translate and review readings. Saved keys and model selections are preserved.',
         'The PDF reader keeps the original page layout. Fixed sideways vertical Japanese text and misplaced furigana. Local OCR supports scanned pages and image-only EPUBs.',
         'Export mixed batches in their original file formats in one archive. Exported PDFs are regenerated and may differ in layout from the originals.',

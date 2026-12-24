@@ -7,7 +7,6 @@ const {
   compareVersions,
   selectAsset,
   fetchLatestRelease,
-  preferMirror,
   shouldAutoCheck,
   createAndroidDriver,
   createDesktopDriver,
@@ -76,7 +75,7 @@ test('selectAsset picks .apk for android, -windows.exe for desktop, and undefine
   assert.equal(selectAsset(SAMPLE_RELEASE, 'web'), undefined);
 });
 
-test('fetchLatestRelease succeeds via GitHub direct, falls back to relay on failure, and throws if both fail', async () => {
+test('GitHub release uses the published checksums file for older assets', async () => {
   const sumsContent = [
     `${SAMPLE_APK_HASH}  Uku-Furigana-v1.3.0.apk`,
     `${SAMPLE_EXE_HASH} *Uku-Furigana-v1.3.0-windows.exe`,
@@ -135,66 +134,32 @@ test('fetchLatestRelease succeeds via GitHub direct, falls back to relay on fail
     name: 'Uku-Furigana-v1.3.0.apk',
     size: 100,
     url: 'https://gh.example/Uku-Furigana-v1.3.0.apk',
-    mirrorUrl: 'https://uku.saiaino.xyz/api/update/dl/v1.3.0/Uku-Furigana-v1.3.0.apk',
     sha256: SAMPLE_APK_HASH,
   });
+});
 
-  // GitHub missing SHA256SUMS.txt -> falls back to relay
-  let relayCalled = false;
-  const fallbackFetch = async url => {
-    if (url.includes('api.github.com')) {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          tag_name: 'v1.3.0',
-          body: 'No sums asset',
-          assets: [
-            {
-              name: 'Uku-Furigana-v1.3.0.apk',
-              size: 100,
-              browser_download_url: 'https://gh.example/Uku-Furigana-v1.3.0.apk',
-            },
-          ],
-        }),
-      };
-    }
-    if (url.endsWith('/api/update/latest')) {
-      relayCalled = true;
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          version: '1.3.0',
-          tag: 'v1.3.0',
-          notes: 'Relay notes',
-          sums: { 'Uku-Furigana-v1.3.0.apk': SAMPLE_APK_HASH },
-          assets: [
-            {
-              name: 'Uku-Furigana-v1.3.0.apk',
-              size: 100,
-              url: 'https://gh.example/Uku-Furigana-v1.3.0.apk',
-              mirrorUrl: 'https://uku.saiaino.xyz/api/update/dl/v1.3.0/Uku-Furigana-v1.3.0.apk',
-            },
-          ],
-        }),
-      };
-    }
-    throw new Error(`Unexpected URL: ${url}`);
-  };
+test('fetches only the public GitHub release and uses native SHA-256 asset digests', async () => {
+  const url = 'https://github.com/Cheese-nya/uku-furigana/releases/download/v2.1.0/Uku-Furigana-v2.1.0.apk';
+  const calls = [];
+  const release = await fetchLatestRelease({ fetch: async address => {
+    calls.push(address);
+    return Response.json({ tag_name: 'v2.1.0', assets: [
+      { name: 'Uku-Furigana-v2.1.0.apk', browser_download_url: url, digest: 'sha256:' + SAMPLE_APK_HASH, size: 123 },
+    ] });
+  } });
+  assert.deepEqual(calls, ['https://api.github.com/repos/Cheese-nya/uku-furigana/releases/latest']);
+  assert.equal(release.version, '2.1.0');
+  assert.deepEqual(release.assets[0], { name: 'Uku-Furigana-v2.1.0.apk', size: 123, url, sha256: SAMPLE_APK_HASH });
+});
 
-  const relayResult = await fetchLatestRelease({ fetch: fallbackFetch });
-  assert.equal(relayCalled, true);
-  assert.equal(relayResult.notes, 'Relay notes');
-  assert.equal(relayResult.assets[0].sha256, SAMPLE_APK_HASH);
-
-  // Both fail -> throws Error
-  await assert.rejects(
-    fetchLatestRelease({
-      fetch: async () => ({ ok: false, status: 503 }),
-    }),
-    /Failed to fetch latest release/,
-  );
+test('never falls back to the old channel on GitHub outages or invalid checksums', async () => {
+  for (const response of [new Response(null, { status: 503 }), Response.json({
+    tag_name: 'v2.1.0', assets: [{ name: 'test.apk', digest: 'sha256:invalid', browser_download_url: 'https://github.com/test.apk' }],
+  })]) {
+    const calls = [];
+    await assert.rejects(fetchLatestRelease({ fetch: async url => { calls.push(url); return response; } }), /HTTP 503|Missing SHA256SUMS/);
+    assert.deepEqual(calls, ['https://api.github.com/repos/Cheese-nya/uku-furigana/releases/latest']);
+  }
 });
 
 test('shouldAutoCheck returns true when null or >= 6 hours elapsed', () => {
@@ -550,34 +515,6 @@ test('a desktop build waits for the pywebview bridge instead of pinning the manu
   assert.equal(desktopBridgeMissing({}, 'android'), false);
   assert.equal(desktopBridgeMissing(undefined, 'web'), false);
 });
-
-test('when GitHub is unreachable the mirror becomes the primary download URL, and GitHub the fallback', async () => {
-  const GH = 'https://github.com/x/y/releases/download/v1.3.0/Uku-Furigana-v1.3.0.apk';
-  const MIRROR = 'https://uku.saiaino.xyz/api/update/dl/v1.3.0/Uku-Furigana-v1.3.0.apk';
-  const fetchStub = async url => {
-    if (url.includes('api.github.com')) throw new TypeError('blocked');
-    return {
-      ok: true, status: 200,
-      json: async () => ({ version: '1.3.0', tag: 'v1.3.0', notes: '', assets: [{ name: 'Uku-Furigana-v1.3.0.apk', size: 1, url: GH, mirrorUrl: MIRROR, sha256: SAMPLE_APK_HASH }] }),
-    };
-  };
-  const release = await fetchLatestRelease({ fetch: fetchStub });
-  assert.equal(release.assets[0].url, MIRROR);
-  assert.equal(release.assets[0].mirrorUrl, GH);
-});
-
-test('preferMirror leaves assets without a mirror alone and does not mutate its input', () => {
-  const input = { version: '1', tag: 'v1', notes: '', assets: [
-    { name: 'a.apk', size: 1, url: 'gh-a', mirrorUrl: 'mir-a' },
-    { name: 'b.apk', size: 1, url: 'gh-b' },
-  ] };
-  const out = preferMirror(input);
-  assert.equal(out.assets[0].url, 'mir-a');
-  assert.equal(out.assets[0].mirrorUrl, 'gh-a');
-  assert.deepEqual(out.assets[1], input.assets[1]);
-  assert.equal(input.assets[0].url, 'gh-a');
-});
-
 
 test('issue #28: only the automatic download waits for Wi-Fi; a tap on download may use mobile data', async () => {
   const sent = [];

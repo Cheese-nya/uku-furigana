@@ -125,6 +125,7 @@ async function fetchFromGitHub(fetchFn: typeof fetch, timeoutMs: number): Promis
     assets?: Array<{
       name?: string;
       size?: number;
+      digest?: string;
       browser_download_url?: string;
       url?: string;
     }>;
@@ -138,20 +139,24 @@ async function fetchFromGitHub(fetchFn: typeof fetch, timeoutMs: number): Promis
   const notes = typeof data?.body === 'string' ? data.body : typeof data?.notes === 'string' ? data.notes : '';
   const rawAssets = Array.isArray(data?.assets) ? data.assets : [];
 
-  const sumsAsset = rawAssets.find(a => a?.name === 'SHA256SUMS.txt');
-  const sumsUrl = sumsAsset?.browser_download_url || sumsAsset?.url;
-  if (!sumsAsset || !sumsUrl) {
-    throw new Error('Missing SHA256SUMS.txt asset');
+  // GitHub includes SHA-256 digests in its CORS-enabled release API. Browser
+  // clients cannot always read the separate checksums file on github.com.
+  const sums = new Map<string, string>();
+  const packages = rawAssets.filter(item => isSupportedAssetName(item?.name));
+  for (const item of packages) {
+    const digest = /^sha256:([a-f0-9]{64})$/i.exec(item.digest ?? '');
+    if (digest && item.name) sums.set(item.name, digest[1].toLowerCase());
   }
-
-  const sumsRes = await fetchWithTimeout(fetchFn, sumsUrl, timeoutMs);
-  if (!sumsRes.ok) {
-    throw new Error(`SHA256SUMS.txt HTTP ${sumsRes.status}`);
-  }
-  const sumsText = await sumsRes.text();
-  const sums = parseSha256Sums(sumsText);
-  if (sums.size === 0) {
-    throw new Error('Empty SHA256SUMS.txt');
+  if (packages.some(item => !sums.has(item.name!))) {
+    const sumsAsset = rawAssets.find(a => a?.name === 'SHA256SUMS.txt');
+    const sumsUrl = sumsAsset?.browser_download_url || sumsAsset?.url;
+    if (!sumsUrl) throw new Error('Missing SHA256SUMS.txt asset');
+    const sumsRes = await fetchWithTimeout(fetchFn, sumsUrl, timeoutMs);
+    if (!sumsRes.ok) throw new Error(`SHA256SUMS.txt HTTP ${sumsRes.status}`);
+    for (const [name, hash] of parseSha256Sums(await sumsRes.text())) {
+      if (sums.has(name) && sums.get(name) !== hash) throw new Error('Conflicting GitHub checksums');
+      sums.set(name, hash);
+    }
   }
 
   const assets: ReleaseAsset[] = [];
@@ -166,7 +171,6 @@ async function fetchFromGitHub(fetchFn: typeof fetch, timeoutMs: number): Promis
       name: item.name,
       size: Number(item.size) || 0,
       url,
-      mirrorUrl: `${RELAY_BASE}/api/update/dl/${tag}/${item.name}`,
       sha256,
     });
   }
@@ -238,16 +242,6 @@ export interface FetchLatestReleaseDeps {
   timeoutMs?: number;
 }
 
-/** Swap each asset's primary and fallback download URLs so the mirror is tried first. */
-export function preferMirror(release: ReleaseInfo): ReleaseInfo {
-  return {
-    ...release,
-    assets: release.assets.map(asset => (
-      asset.mirrorUrl && asset.url ? { ...asset, url: asset.mirrorUrl, mirrorUrl: asset.url } : asset
-    )),
-  };
-}
-
 export async function fetchLatestRelease(deps?: FetchLatestReleaseDeps): Promise<ReleaseInfo> {
   const fetchFn = deps?.fetch ?? (typeof fetch !== 'undefined' ? fetch : undefined);
   if (typeof fetchFn !== 'function') {
@@ -255,26 +249,11 @@ export async function fetchLatestRelease(deps?: FetchLatestReleaseDeps): Promise
   }
   const timeoutMs = deps?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
 
-  let githubErr: unknown = 'skipped';
-  // Test builds (NEXT_PUBLIC_UPDATE_SOURCE=relay) go straight to the relay so a fake release can be served.
-  if (process.env.NEXT_PUBLIC_UPDATE_SOURCE !== 'relay') {
-    try {
-      return await fetchFromGitHub(fetchFn, timeoutMs);
-    } catch (err) {
-      githubErr = err;
-    }
-  }
-
-  try {
-    const release = await fetchFromRelay(fetchFn, timeoutMs);
-    // GitHub just failed us (blocked or stalling, as it often does in mainland China), so downloading from it
-    // first would only cost a stall before the mirror; put the mirror first.
-    return githubErr === 'skipped' ? release : preferMirror(release);
-  } catch (relayErr) {
-    const ghMsg = githubErr instanceof Error ? githubErr.message : String(githubErr);
-    const rlMsg = relayErr instanceof Error ? relayErr.message : String(relayErr);
-    throw new Error(`Failed to fetch latest release (GitHub: ${ghMsg}; Relay: ${rlMsg})`);
-  }
+  // Only explicit update-test builds use the fixture server. Production
+  // builds must never fall back to the former cloud release channel.
+  return process.env.NEXT_PUBLIC_UPDATE_SOURCE === 'relay'
+    ? fetchFromRelay(fetchFn, timeoutMs)
+    : fetchFromGitHub(fetchFn, timeoutMs);
 }
 
 export const checkForUpdate = fetchLatestRelease;
