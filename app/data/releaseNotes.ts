@@ -12,6 +12,28 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '2.1.0',
+    date: '2026-12-24',
+    items: {
+      'zh-CN': [
+        'Gemini 现支持 Google 原生 API。在「设置 → 翻译与查词 → 大模型 API」中选择 Gemini，粘贴 Google AI Studio 的 API Key，即可选择模型、测试连接、翻译和校对读音。已有的 Key 和模型设置会保留。',
+        'PDF 阅读器固定使用原页版式，修复部分日文竖排文档侧转和振假名错位。扫描页和图片型 EPUB 支持本地 OCR。',
+        '「全部导出」新增「按原格式」，可一次打包导出多种文件。导出的 PDF 会重新生成，版式可能与原件不同。',
+        '台本库恢复 JSON 备份导入与导出。请另行保存原始文档和图片。',
+        '改进 Pixiv 公开小说的免登录导入，优化批处理和大文件导入进度显示。',
+        '新增 Linux 压缩包和 Arch Linux 安装包。',
+      ],
+      en: [
+        'Gemini now uses the native Google API. Choose Gemini in Settings → Translation & Lookup → LLM API and enter a Google AI Studio key to select models, test the connection, translate and review readings. Saved keys and model selections are preserved.',
+        'The PDF reader keeps the original page layout. Fixed sideways vertical Japanese text and misplaced furigana. Local OCR supports scanned pages and image-only EPUBs.',
+        'Export mixed batches in their original file formats in one archive. Exported PDFs are regenerated and may differ in layout from the originals.',
+        'Restored JSON library backup and import. Keep your original documents and images separately.',
+        'Improved signed-out imports of public Pixiv novels and progress reporting for large imports and batch exports.',
+        'Added Linux archives and Arch Linux packages.',
+      ],
+    },
+  },
+  {
     version: '1.9.0-rc.7',
     date: '2026-12-20',
     items: {

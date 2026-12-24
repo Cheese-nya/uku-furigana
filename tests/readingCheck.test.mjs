@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
 import { before, test } from 'node:test';
@@ -13,7 +14,7 @@ before(async () => {
   const kuromoji = loadTypescript('../app/utils/kuromojiEngine.ts');
   const kuromojiPackage = await import('kuromoji');
   const original = kuromojiPackage.default.builder;
-  kuromojiPackage.default.builder = options => original({ ...options, dicPath: new URL('../public/dict/', import.meta.url).pathname });
+  kuromojiPackage.default.builder = options => original({ ...options, dicPath: fileURLToPath(new URL('../public/dict/', import.meta.url)) });
   await initKuromoji();
   delete globalThis.window;
   assert.ok(kuromoji.isKuromojiReady());

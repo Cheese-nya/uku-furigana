@@ -30,8 +30,10 @@ test('listModels sends the key to /models, drops non-chat models and lists free 
   });
   assert.deepEqual(seen, [['https://x/v1/models', 'Bearer k']]);
   assert.deepEqual(models, [{ id: 'a:free', price: 'free' }, { id: 'paid-b', price: 'paid' }]);
-  const gemini = await listModels({ provider: 'gemini', baseUrl: 'https://g', model: '', apiKey: 'k' }, async () => json({ data: [{ id: 'models/gemini-2.5-pro' }, { id: 'models/gemini-2.5-flash' }] }));
-  assert.deepEqual(gemini, [{ id: 'gemini-2.5-flash', price: 'quota' }, { id: 'gemini-2.5-pro', price: 'paid' }]);
+  const gemini = await listModels({ provider: 'gemini', baseUrl: 'https://g', model: '', apiKey: 'k' }, async () => json({
+    models: ['gemini-2.5-pro', 'gemini-2.5-flash'].map(id => ({ name: 'models/' + id, supportedGenerationMethods: ['generateContent'] })),
+  }));
+  assert.deepEqual(gemini, [{ id: 'gemini-2.5-flash', price: 'unknown' }, { id: 'gemini-2.5-pro', price: 'unknown' }]);
   await assert.rejects(listModels({ baseUrl: 'https://x/v1', model: '', apiKey: '' }, async () => ({ ok: false, status: 401 })), /401/);
 });
 

@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -802,7 +803,7 @@ test('importEpub allows image-only fixed-layout, reflowable, and sole-spine cove
   assert.ok(typeof generateSRT(lines) === 'string');
   const docx = await buildDocxBlob(lines, 'hiragana');
   const epub = await buildEpubBlob(lines, { title: 'Manga Fixed' });
-  const root = new URL('../', import.meta.url).pathname;
+  const root = fileURLToPath(new URL('../', import.meta.url));
   const origFetch = globalThis.fetch;
   globalThis.fetch = async url => {
     const target = String(url);

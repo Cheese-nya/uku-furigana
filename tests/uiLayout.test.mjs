@@ -76,6 +76,6 @@ test('ReadingToolsSheet constrains OCR engine, segmented selectors, buttons, and
 test('LlmFields wraps long error and connection test status strings', () => {
   const llm = read('app/components/LlmFields.tsx');
   assert.match(llm, /modelsError && <p role="alert" className="[^"]*break-words \[overflow-wrap:anywhere\]/);
-  assert.match(llm, /<span className="min-w-0 flex-1">\{fill\(/);
+  assert.match(llm, /<span className="min-w-0 flex-1">\{[^<]*fill\([^<]*toolsModelSummary[^<]*<\/span>/);
   assert.match(llm, /min-w-0 break-words \[overflow-wrap:anywhere\]/);
 });

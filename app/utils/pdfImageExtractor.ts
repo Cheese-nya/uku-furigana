@@ -1,5 +1,6 @@
 import { throwIfAborted } from './importErrors';
 import { installPdfJsCompat } from './pdfjsCompat';
+import { pdfLayoutMatrix } from './pdfReaderUtils';
 
 interface PdfObjectStoreLike {
   get(name: string, callback?: (value: unknown) => void): unknown;
@@ -10,7 +11,7 @@ export interface PdfImagePageLike {
   getOperatorList?(): Promise<{ fnArray: number[]; argsArray: unknown[][] }>;
   objs?: PdfObjectStoreLike;
   commonObjs?: PdfObjectStoreLike;
-  getViewport?(params: { scale: number }): { width: number; height: number };
+  getViewport?(params: { scale: number; rotation?: number }): { width: number; height: number };
   render?(params: { canvasContext: CanvasRenderingContext2D; viewport: unknown; intent?: 'display' | 'print' }):
     | { promise: Promise<void> }
     | Promise<void>;
@@ -82,13 +83,13 @@ export function hasInvisibleTranscript(
 export function hasUncoveredLargeRasterImage(
   ops: Partial<Record<string, number>>,
   list: { fnArray: number[]; argsArray: unknown[][] },
-  pageSize: { width: number; height: number },
+  pageSize: { width: number; height: number; transform?: number[] },
   textCoverageBoxesPct: ReadonlyArray<{ xPct: number; yPct: number; widthPct: number; heightPct: number }> = [],
   minAreaRatio = 0.25,
 ): boolean {
   if (!(pageSize.width > 0 && pageSize.height > 0)) return false;
   const pageArea = pageSize.width * pageSize.height;
-  let ctm: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
+  let ctm = pdfLayoutMatrix(pageSize);
   const stack: Array<[number, number, number, number, number, number]> = [];
   for (let i = 0; i < list.fnArray.length; i += 1) {
     const fn = list.fnArray[i];
@@ -358,7 +359,7 @@ export async function defaultEncodeImage(image: unknown): Promise<EncodedImage |
 export async function extractPageImages(
   page: PdfImagePageLike,
   pageIndex: number,
-  pageSize: { width: number; height: number } | null,
+  pageSize: { width: number; height: number; transform?: number[] } | null,
   options: PdfImageExtractionOptions = {},
 ): Promise<{ images: PdfImageItem[]; skipped: number; failed: number }> {
   if (!pageSize || !page.getOperatorList) return { images: [], skipped: 0, failed: 0 };
@@ -378,7 +379,7 @@ export async function extractPageImages(
   const images: PdfImageItem[] = [];
   let ignored = 0;
   let failed = 0;
-  let ctm: [number, number, number, number, number, number] = [1, 0, 0, 1, 0, 0];
+  let ctm = pdfLayoutMatrix(pageSize);
   const ctmStack: Array<[number, number, number, number, number, number]> = [];
   let seenTransform = false;
 
@@ -450,7 +451,7 @@ export async function extractPageImages(
       failed += 1;
       continue;
     }
-    const y = seenTransform ? Math.round((ctm[5] + Math.max(0, ctm[3])) * 10) / 10 : undefined;
+    const y = seenTransform ? Math.round((ctm[5] + Math.max(0, ctm[1]) + Math.max(0, ctm[3])) * 10) / 10 : undefined;
     images.push({
       id: `img-${pageIndex + 1}-${images.length + 1}`,
       pageIndex,
@@ -470,12 +471,12 @@ export async function renderPdfCover(
   return encode(page);
 }
 
-export async function defaultCoverEncoder(page: PdfImagePageLike): Promise<EncodedImage | null> {
+export async function defaultCoverEncoder(page: PdfImagePageLike, rotation?: number): Promise<EncodedImage | null> {
   if (typeof document === 'undefined' || !page.render || !page.getViewport) return null;
-  const base = page.getViewport({ scale: 1 });
+  const base = page.getViewport({ scale: 1, rotation });
   if (positive(base.width) <= 0 || positive(base.height) <= 0) return null;
   const scale = Math.min(2, Math.max(1, 600 / Math.max(base.width, base.height)));
-  const viewport = page.getViewport({ scale });
+  const viewport = page.getViewport({ scale, rotation });
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.ceil(viewport.width));
   canvas.height = Math.max(1, Math.ceil(viewport.height));

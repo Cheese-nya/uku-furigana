@@ -178,7 +178,20 @@ export async function fetchPixivNovel(urlOrId: string, options: PixivFetchOption
     }
   }
   const sameOrigin = typeof window !== 'undefined' && window.location?.origin === RELAY_BASE;
-  const account = await withPixivTimeout(() => getPixivAccountStatus(), 2_000).catch(() => null);
+  const nativeWindow = typeof window === 'undefined' ? undefined : window as unknown as {
+    AndroidBridge?: { getPixivAccountStatus?: unknown };
+    pywebview?: { api?: { pixiv_account_status?: unknown } };
+  };
+  const hasDevicePixivSession = !!getNativePixivBridge()
+    || typeof nativeWindow?.AndroidBridge?.getPixivAccountStatus === 'function'
+    || typeof nativeWindow?.pywebview?.api?.pixiv_account_status === 'function';
+  // Anonymous web imports should never probe account state first. Besides saving a
+  // round trip, this keeps a missing helper/session from looking like a login prompt.
+  // Native shells still check their local bridge so a logged-in device can read works
+  // that Pixiv marks as restricted.
+  const account = hasDevicePixivSession
+    ? await withPixivTimeout(() => getPixivAccountStatus(), 2_000).catch(() => null)
+    : null;
   const hasLocalSession = account?.supported && account.loggedIn;
   // A blocked device connection must not delay the working relay indefinitely.
   const deadline = Date.now() + (sameOrigin || hasLocalSession ? RELAY_TIMEOUT_MS : 8_000);

@@ -6,7 +6,7 @@ const {
   DEFAULT_TRANSLATION_SETTINGS, Translator, TranslationError,
   loadTranslationSettings, llmNeedsApiKey, needsTranslation, parseIncrementalArray, parseLlmTranslations,
   reasoningParams, saveTranslationSettings, translateLlm, translationConcurrency, translateMicrosoft,
-  usableCachedTranslation, validateTranslationSettings,
+  validateTranslationSettings,
 } = loadTypescript('../app/utils/translation.ts');
 const { MemoryTranslationStore, TranslationStore, defaultTranslationStore } = loadTypescript('../app/utils/translationStore.ts');
 
@@ -563,7 +563,7 @@ test('reasoningParams disables or minimizes thinking per platform and retries on
   assert.deepEqual(reasoningParams({ provider: 'siliconflow', baseUrl: '', model: 'Qwen/Qwen3-8B', apiKey: '' }), { enable_thinking: false });
   assert.deepEqual(reasoningParams({ provider: 'dashscope', baseUrl: '', model: 'qwen3-8b', apiKey: '' }), { enable_thinking: false });
   assert.deepEqual(reasoningParams({ provider: 'siliconflow', baseUrl: '', model: 'deepseek-ai/DeepSeek-V3', apiKey: '' }), {});
-  assert.deepEqual(reasoningParams({ provider: 'gemini', baseUrl: '', model: 'gemini-2.5-flash', apiKey: '' }), { reasoning_effort: 'none' });
+  assert.deepEqual(reasoningParams({ provider: 'gemini', baseUrl: '', model: 'gemini-2.5-flash', apiKey: '' }), { thinkingConfig: { thinkingBudget: 0 } });
   assert.deepEqual(reasoningParams({ provider: 'gemini', baseUrl: '', model: 'gemini-2.0-flash', apiKey: '' }), {});
   assert.deepEqual(reasoningParams({ provider: 'openrouter', baseUrl: '', model: 'google/gemma-3-27b-it:free', apiKey: '' }), { reasoning: { effort: 'low' } });
   assert.deepEqual(reasoningParams({ provider: 'deepseek', baseUrl: '', model: 'deepseek-chat', apiKey: '' }), {});

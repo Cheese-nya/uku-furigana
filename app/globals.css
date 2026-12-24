@@ -905,8 +905,6 @@ html[data-glass-busy] .glass { -webkit-backdrop-filter: blur(12px) saturate(180%
 .uku-pdf-text-layer {
   position: absolute;
   inset: 0;
-  width: 100% !important;
-  height: 100% !important;
   overflow: hidden;
   text-align: initial;
   opacity: 1;
@@ -920,6 +918,18 @@ html[data-glass-busy] .glass { -webkit-backdrop-filter: blur(12px) saturate(180%
   --min-font-size: 1;
   --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
   --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.uku-pdf-text-layer[data-main-rotation="90"] {
+  transform: rotate(90deg) translateY(-100%);
+}
+
+.uku-pdf-text-layer[data-main-rotation="180"] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+
+.uku-pdf-text-layer[data-main-rotation="270"] {
+  transform: rotate(270deg) translateX(-100%);
 }
 
 .uku-pdf-text-layer span,

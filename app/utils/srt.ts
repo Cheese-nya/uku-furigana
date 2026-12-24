@@ -135,13 +135,22 @@ function cleanTranslation(value?: string): string {
   return (value ?? '').replace(/\r\n?/g, '\n').trim();
 }
 
-/** TXT export: each annotated line as its own paragraph, with optional line-by-line translation below. */
-export function generateTXT(lines: ScriptLine[], translations?: readonly (string | undefined)[]): string {
+function annotatedRows(lines: ScriptLine[], translations?: readonly (string | undefined)[]): string[] {
   return lines.map((line, index) => {
     const base = annotatedText(line);
     const translation = cleanTranslation(translations?.[index]);
     return translation ? `${base}\n${translation}` : base;
-  }).join('\n\n');
+  });
+}
+
+/** TXT export: each annotated line as its own paragraph, with optional line-by-line translation below. */
+export function generateTXT(lines: ScriptLine[], translations?: readonly (string | undefined)[]): string {
+  return annotatedRows(lines, translations).join('\n\n');
+}
+
+/** Keep Markdown lists and tables together. */
+export function generateMarkdown(lines: ScriptLine[], translations?: readonly (string | undefined)[]): string {
+  return annotatedRows(lines, translations).join('\n');
 }
 
 /** Preserve imported cue timing and grouping when the user has not changed the cue layout. */
@@ -150,6 +159,30 @@ export function generateSRT(
   cues?: SrtCue[],
   translations?: readonly (string | undefined)[],
 ): string {
+  return generateSubtitles(lines, cues, translations, 'srt');
+}
+
+export function generateVTT(
+  lines: ScriptLine[],
+  cues?: SrtCue[],
+  translations?: readonly (string | undefined)[],
+): string {
+  return 'WEBVTT\n\n' + generateSubtitles(lines, cues, translations, 'vtt');
+}
+
+function generateSubtitles(
+  lines: ScriptLine[],
+  cues: SrtCue[] | undefined,
+  translations: readonly (string | undefined)[] | undefined,
+  format: 'srt' | 'vtt',
+): string {
+  const renderCue = (index: string, start: string, end: string, content: string) => {
+    if (format === 'vtt') {
+      const escaped = content.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return `${index}\n${start.replace(',', '.')} --> ${end.replace(',', '.')}\n${escaped}`;
+    }
+    return `${index}\n${start} --> ${end}\n${content}`;
+  };
   const cueLineCount = cues?.reduce((total, cue) => total + cue.lines.length, 0) || 0;
   if (cues?.length && cueLineCount === lines.length) {
     let lineIndex = 0;
@@ -163,7 +196,7 @@ export function generateSRT(
         if (translation) translationRows.push(translation);
       }
       const content = [...sourceRows, ...translationRows].join('\n');
-      return `${cue.index}\n${cue.start} --> ${cue.end}\n${content}`;
+      return renderCue(cue.index, cue.start, cue.end, content);
     }).join('\n\n') + '\n';
   }
   return lines.map((line, index) => {
@@ -171,7 +204,7 @@ export function generateSRT(
     const endTime = formatSRTTime(index * 4 + 3);
     const translation = cleanTranslation(translations?.[index]);
     const body = translation ? `${annotatedText(line)}\n${translation}` : annotatedText(line);
-    return `${index + 1}\n${startTime} --> ${endTime}\n${body}\n`;
+    return renderCue(String(index + 1), startTime, endTime, body) + '\n';
   }).join('\n');
 }
 

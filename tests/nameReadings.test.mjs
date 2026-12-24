@@ -1,10 +1,11 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { before, test } from 'node:test';
 import { loadTypescript } from './loadTypescript.mjs';
 
 const {
   nameReadingSkeleton, normalizeNameKey, normalizeNameReading, splitNameReadingSegments,
-  buildNameReadingTable, builtInNameReadingTable, buildImportedReadingData, mergeReadingTables,
+  buildNameReadingTable, buildImportedReadingData, mergeReadingTables,
   applyNameReadings, applyFlexibleGlossary, applyImportedReadingCompounds,
 } = loadTypescript('../app/utils/nameReadings.ts');
 const { annotateLine, formatRuby } = loadTypescript('../app/utils/furigana.ts');
@@ -31,7 +32,7 @@ const ruby = (line, surface) => {
   return null;
 };
 
-before(async () => { await initKuromoji(new URL('../public/dict/', import.meta.url).pathname); });
+before(async () => { await initKuromoji(fileURLToPath(new URL('../public/dict/', import.meta.url))); });
 
 test('the NFKC skeleton maps whitespace-free matches back to UTF-16 offsets', () => {
   const text = '峰岸  　美丘';
@@ -46,7 +47,6 @@ test('the NFKC skeleton maps whitespace-free matches back to UTF-16 offsets', ()
 });
 
 test('built-in name readings preserve original whitespace and ruby segments', async () => {
-  const table = builtInNameReadingTable();
   for (const text of ['峰岸美丘', '峰岸 美丘', '峰岸　美丘', '峰岸  \u3000 美丘', '峰岸美丘さん']) {
     const line = (await collect(createAnnotator(), task(text)));
     assert.equal(line.tokens.map(token => token.surface).join(''), text, text);

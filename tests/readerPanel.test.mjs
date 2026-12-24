@@ -358,3 +358,11 @@ test('阅读器：M3 原版 PDF/EPUB 阅读器集成、降级提示、page.tsx �
     }
   }
 });
+
+test('PDF stays in the source layout while EPUB keeps the reflow switch', () => {
+  const pdfReader = read('../app/components/PdfOriginalReader.tsx');
+  assert.doesNotMatch(pdfReader, /onSwitchToReflow|reader-switch-reflow-btn/);
+  assert.match(source, /fixedLayout=\{book.format === 'pdf'\}/);
+  assert.match(source, /book.format === 'pdf' \? \(\s*<div role="alert"[^>]*>\s*\{t.readerPdfLoadError\}/);
+  assert.match(read('../app/components/EpubOriginalReader.tsx'), /reader-switch-reflow-btn/);
+});

@@ -275,7 +275,6 @@ export async function reviewReadings(
     batches.push(pending.slice(offset, offset + batchSize));
   }
 
-  const url = `${llm.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const hasInfer = pending.some(item => item.mode === 'infer');
   const systemPrompt = buildSystemPrompt(hasInfer, options?.glossary);
 
@@ -304,7 +303,7 @@ export async function reviewReadings(
       { role: 'user', content: JSON.stringify(payload) },
     ];
 
-    const reply = await chat(url, llm, messages, fetchImpl, signal);
+    const reply = await chat(llm, messages, fetchImpl, signal);
     const parsed = parseReviewReply(reply);
     const batchResults: ReadingReviewResult[] = [];
     const newCacheEntries: AiReviewCacheEntry[] = [];

@@ -11,6 +11,7 @@ import {
   IconBooks,
   IconCheck,
   IconChevronDown,
+  IconDownload,
   IconEdit,
   IconFolder,
   IconGear,
@@ -47,6 +48,8 @@ export interface LibraryPanelProps {
   onCreateOrUpdateBook: (input: { title: string; author?: string; category?: BookCategory; folderId?: string | null; content: string }) => void;
   onToggleFavorite: (bookId: string) => void;
   onDeleteBook: (bookId: string) => void;
+  onExportBackup: () => Promise<void>;
+  onImportBackup: (file: File) => Promise<void>;
 }
 
 type SortMode = 'recent' | 'updated' | 'title';
@@ -73,7 +76,7 @@ const fill = (template: string, values: Record<string, string | number>) =>
 
 export function LibraryPanel({
   t, books, folders, onCreateFolder, onRenameFolder, onDeleteFolder, onMoveBook, onOpenInReader, onOpenInEditor, onImportFiles, onImportPixivNovel, onUpdateBookMetadata,
-  onCreateOrUpdateBook, onToggleFavorite, onDeleteBook, onOpenPixivAccount,
+  onCreateOrUpdateBook, onToggleFavorite, onDeleteBook, onOpenPixivAccount, onExportBackup, onImportBackup,
 }: LibraryPanelProps) {
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<Filter>('all');
@@ -102,8 +105,23 @@ export function LibraryPanel({
   const [pixivBusy, setPixivBusy] = useState(false);
   const [pixivError, setPixivError] = useState('');
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const backupFileRef = useRef<HTMLInputElement | null>(null);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
   const searchRef = useGlass<HTMLLabelElement>();
+  const [backupError, setBackupError] = useState('');
+
+  const importBackup = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      await onImportBackup(file);
+      setBackupError('');
+    } catch (error) {
+      setBackupError(error instanceof Error ? error.message : String(error));
+      setNewOpen(true);
+    }
+  };
 
   const categoryLabel: Record<Filter, string> = {
     all: t.libraryCategoryAll,
@@ -356,10 +374,14 @@ export function LibraryPanel({
       </GlassPopover>
 
       <GlassPopover open={newOpen} onClose={() => setNewOpen(false)} anchor={newAnchor} ariaLabel={t.libraryNewShort}>
+        {backupError && <p role="alert" className="max-w-[260px] px-3 py-2 text-xs text-[var(--danger)]">{t.libraryBackupImportFailedNotice} {backupError}</p>}
         <PopoverItem icon={<IconImport size={17} />} detail={t.libraryImportFormats} onClick={() => { setNewOpen(false); fileRef.current?.click(); }}>{t.libraryImportBook}</PopoverItem>
+        <PopoverItem icon={<IconDownload size={17} />} onClick={() => { setNewOpen(false); void onExportBackup(); }}>{t.libraryExportBackup}</PopoverItem>
+        <PopoverItem icon={<IconImport size={17} />} onClick={() => { setNewOpen(false); backupFileRef.current?.click(); }}>{t.libraryImportBackup}</PopoverItem>
         <PopoverItem icon={<IconLink size={17} />} data-testid="pixiv-import-toggle-btn" onClick={() => { setNewOpen(false); setPixivError(''); setPixivOpen(true); }}>{t.libPixivImportBtn}</PopoverItem>
         <PopoverItem icon={<IconPaste size={17} />} onClick={() => { setNewOpen(false); setComposerOpen(true); }}>{t.libraryNewBook}</PopoverItem>
       </GlassPopover>
+      <input ref={backupFileRef} type="file" accept="application/json,.json" className="hidden" onChange={event => { void importBackup(event); }} />
 
       {/* Context menu (right-click / long-press) */}
       <GlassPopover open={!!menu} onClose={() => setMenu(null)} point={menu?.point} ariaLabel={menu?.book.title}>

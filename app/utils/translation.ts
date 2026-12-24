@@ -1,3 +1,4 @@
+import { GEMINI_BASE_URL, geminiHeaders, geminiModelId, geminiOutput, geminiRequest } from './gemini';
 import { logEvent } from './appLog';
 import type { TranslationCache } from './translationStore';
 
@@ -67,12 +68,17 @@ export function validateTranslationSettings(value: unknown): TranslationSettings
   const source = (typeof value === 'object' && value !== null ? value : {}) as Partial<TranslationSettings>;
   const llm = (typeof source.llm === 'object' && source.llm !== null ? source.llm : {}) as Partial<LlmSettings>;
   const defaults = DEFAULT_TRANSLATION_SETTINGS;
-  const validLlm = (value: Partial<LlmSettings>, fallback: LlmSettings): LlmSettings => ({
-    baseUrl: text(value.baseUrl, fallback.baseUrl),
-    model: text(value.model, fallback.model),
-    apiKey: text(value.apiKey, '', true),
-    provider: text(value.provider, fallback.provider ?? 'custom'),
-  });
+  const validLlm = (value: Partial<LlmSettings>, fallback: LlmSettings): LlmSettings => {
+    const provider = text(value.provider, fallback.provider ?? 'custom');
+    const model = text(value.model, fallback.model);
+    return {
+      // Older Gemini presets saved the OpenAI compatibility URL, including in inactive profiles.
+      baseUrl: provider === 'gemini' ? GEMINI_BASE_URL : text(value.baseUrl, fallback.baseUrl),
+      model: provider === 'gemini' ? geminiModelId(model) : model,
+      apiKey: text(value.apiKey, '', true),
+      provider,
+    };
+  };
   const saved: Record<string, LlmSettings> = {};
   if (typeof source.saved === 'object' && source.saved !== null) {
     for (const [id, value] of Object.entries(source.saved)) {
@@ -434,13 +440,16 @@ export function reasoningParams(llm: LlmSettings): Record<string, unknown> {
   const model = llm.model ?? '';
   if (provider === 'groq' && /gpt-oss/i.test(model)) return { reasoning_effort: 'low' };
   if ((provider === 'siliconflow' || provider === 'dashscope') && /qwen3/i.test(model)) return { enable_thinking: false };
-  if (provider === 'gemini' && /2\.5/.test(model)) return { reasoning_effort: 'none' };
+  if (provider === 'gemini' && /^gemini-2\.5-flash(?:-lite)?(?:-|$)/i.test(geminiModelId(model))) {
+    return { thinkingConfig: { thinkingBudget: 0 } };
+  }
   if (provider === 'openrouter') return { reasoning: { effort: 'low' } };
   return {};
 }
 
 function chatHeaders(llm: LlmSettings): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (llm.provider === 'gemini') return { ...headers, ...geminiHeaders(llm.apiKey) };
   if (llm.apiKey.trim()) headers.Authorization = `Bearer ${llm.apiKey.trim()}`;
   return headers;
 }
@@ -568,7 +577,7 @@ export function usableCachedTranslation(engine: TranslationEngine, value: string
 }
 
 const FORMAT_ERRORS = new Set(['模型返回的 JSON 无法解析', '译文条数不一致', '模型没有返回译文']);
-const REASONING_PARAM_NAMES = ['reasoning_effort', 'enable_thinking', 'reasoning'];
+const REASONING_PARAM_NAMES = ['reasoning_effort', 'enable_thinking', 'reasoning', 'thinkingConfig', 'thinkingBudget', 'thinking_budget'];
 
 function extractContentPiece(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -608,8 +617,14 @@ function sseStreamError(parsed: unknown): TranslationError | null {
   return new TranslationError(detail ? `模型翻译失败：${detail.slice(0, 160)}` : '模型翻译失败', retryable);
 }
 
+function googleReply(payload: unknown): string {
+  const { text, blocked, truncated } = geminiOutput(payload);
+  if (blocked) throw new TranslationError(`Gemini 未返回结果（${blocked}）`, false);
+  if (truncated) throw new TranslationError('Gemini 输出达到长度上限，请缩短文本', false);
+  return text;
+}
+
 export async function chat(
-  url: string,
   llm: LlmSettings,
   messages: { role: string; content: string }[],
   fetchImpl: typeof fetch,
@@ -620,13 +635,24 @@ export async function chat(
 ): Promise<string> {
   throwIfAborted(signal);
   const extra = includeReasoning ? reasoningParams(llm) : {};
+  const google = llm.provider === 'gemini';
+  const model = google ? geminiModelId(llm.model) : llm.model;
+  if (google && !llm.apiKey.trim()) throw new TranslationError('请先填写 Google AI Studio API Key', false);
+  if (google && !/^[\w.-]+$/.test(model)) throw new TranslationError('请填写有效的 Gemini 模型名称', false);
+  const { url, body } = google
+    ? geminiRequest(model, messages, Boolean(onText), extra)
+    : {
+        url: `${llm.baseUrl.trim().replace(/\/+$/, '')}/chat/completions`,
+        body: { model, temperature: 0.3, stream: true, ...extra, messages },
+      };
   const timeout = withTimeoutSignal(signal, timeoutMs);
   let response: Response;
   try {
     response = await fetchImpl(url, {
       method: 'POST',
       headers: chatHeaders(llm),
-      body: JSON.stringify({ model: llm.model, temperature: 0.3, stream: true, ...extra, messages }),
+      body: JSON.stringify(body),
+      ...(google ? { redirect: 'error' } : {}),
       signal: timeout.signal,
     });
   } catch (error) {
@@ -637,13 +663,14 @@ export async function chat(
     if (!response.ok) {
       // Platforms explain refusals in the body (balance, real-name verification, unknown model…): show that.
       const rawClone = typeof response.clone === 'function' ? response.clone() : undefined;
-      const detail = await response.json().then(
+      const rawDetail = await response.json().then(
         extractErrorDetail,
         async () => {
           const textBody = await rawClone?.text?.().catch(() => undefined);
           return textBody && !/^\s*</.test(textBody) ? textBody : undefined;
         },
       );
+      const detail = google ? rawDetail?.replaceAll(llm.apiKey.trim(), '[redacted]') : rawDetail;
       if (
         response.status === 400 &&
         includeReasoning &&
@@ -653,7 +680,7 @@ export async function chat(
       ) {
         logEvent('info', 'translate', `${llm.model}: 400 on reasoning params (${Object.keys(extra).join(', ')}), retrying without them`);
         timeout.cleanup();
-        return chat(url, llm, messages, fetchImpl, signal, onText, false, timeoutMs);
+        return chat(llm, messages, fetchImpl, signal, onText, false, timeoutMs);
       }
       const error = httpError(response.status, '模型翻译');
       if (typeof detail === 'string' && detail.trim()) error.message += `：${detail.trim().slice(0, 160)}`;
@@ -679,9 +706,12 @@ export async function chat(
           return;
         }
         const streamErr = sseStreamError(parsed);
-        if (streamErr) throw streamErr;
+        if (streamErr) {
+          if (google) streamErr.message = streamErr.message.replaceAll(llm.apiKey.trim(), '[redacted]');
+          throw streamErr;
+        }
         const choice = (parsed as { choices?: { delta?: { content?: unknown }; message?: { content?: unknown } }[] } | null)?.choices?.[0];
-        const piece = extractContentPiece(choice?.delta?.content ?? choice?.message?.content);
+        const piece = google ? googleReply(parsed) : extractContentPiece(choice?.delta?.content ?? choice?.message?.content);
         if (piece) {
           accumulated += piece;
           onText?.(accumulated);
@@ -722,7 +752,7 @@ export async function chat(
       if (signal?.aborted || timeout.didTimeout()) wrapTransportError(error, signal, timeout);
       throw new TranslationError('模型返回了无法解析的数据', true);
     }
-    const content = (payload as { choices?: { message?: { content?: unknown } }[] } | null)?.choices?.[0]?.message?.content;
+    const content = google ? googleReply(payload) : (payload as { choices?: { message?: { content?: unknown } }[] } | null)?.choices?.[0]?.message?.content;
     // Some endpoints send content as parts: [{ type: 'text', text }].
     const reply = Array.isArray(content)
       ? content.map(part => (typeof part === 'string' ? part : (part as { text?: unknown })?.text)).filter(part => typeof part === 'string').join('')
@@ -735,7 +765,7 @@ export async function chat(
 }
 
 /**
- * OpenAI-compatible chat endpoint, asked for a JSON array so one request covers a whole batch. When a
+ * Translation model, asked for a JSON array so one request covers a whole batch. When a
  * model cannot keep to that (wrong count, broken JSON, a reply cut off), the batch is split in half and
  * tried again, down to single sentences asked for plain text — so small or reasoning models still work.
  */
@@ -752,7 +782,6 @@ export async function translateLlm(
 ): Promise<string[]> {
   if (!texts.length) return [];
   if (!llm.apiKey.trim() && llmNeedsApiKey(llm)) throw new TranslationError('请先在设置里填写 API Key', false);
-  const url = `${llm.baseUrl.trim().replace(/\/+$/, '')}/chat/completions`;
   const language = TARGET_NAMES[target] || target;
   let emitted = 0;
   const handleText = onItem
@@ -767,7 +796,7 @@ export async function translateLlm(
     : undefined;
   if (texts.length === 1) {
     try {
-      const reply = await chat(url, llm, [
+      const reply = await chat(llm, [
         { role: 'system', content: systemPrompt(target) },
         { role: 'user', content: userPrompt(texts, context, glossary) },
       ], fetchImpl, signal, handleText, true, timeoutMs);
@@ -787,7 +816,7 @@ export async function translateLlm(
     } catch (error) {
       if (!(error instanceof TranslationError) || !FORMAT_ERRORS.has(error.message)) throw error;
       logEvent('info', 'translate', `${llm.model}: single sentence asked as plain text (${error.message.includes('JSON') ? 'unreadable reply' : 'empty reply'})`);
-      const reply = await chat(url, llm, [
+      const reply = await chat(llm, [
         { role: 'system', content: `Translate the Japanese text into ${language}. Reply with the translation only, no quotes, notes or explanations.` },
         { role: 'user', content: texts[0] },
       ], fetchImpl, signal, undefined, true, timeoutMs);
@@ -797,7 +826,7 @@ export async function translateLlm(
     }
   }
   try {
-    const reply = await chat(url, llm, [
+    const reply = await chat(llm, [
       { role: 'system', content: systemPrompt(target) },
       { role: 'user', content: userPrompt(texts, context, glossary) },
     ], fetchImpl, signal, handleText, true, timeoutMs);
@@ -964,7 +993,7 @@ class Lanes {
   }
 }
 
-/** Batched, cached, retrying translator over the Microsoft endpoint or an OpenAI-compatible LLM. */
+/** Batched, cached, retrying translator over the Microsoft endpoint or an LLM. */
 /**
  * Cache slot for a sentence: the target language plus who translated it. Microsoft keeps the plain target
  * (what earlier versions stored), every LLM endpoint + model gets its own slot, so switching models

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadTypescript } from './loadTypescript.mjs';
 
-const { defaultCoverEncoder, defaultEncodeImage, extractPageImages } = loadTypescript('../app/utils/pdfImageExtractor.ts');
+const { defaultCoverEncoder, defaultEncodeImage, extractPageImages, hasUncoveredLargeRasterImage } = loadTypescript('../app/utils/pdfImageExtractor.ts');
 
 const ops = { paintImageXObject: 1, paintJpegXObject: 2, paintInlineImageXObject: 3 };
 
@@ -209,4 +209,13 @@ test('extractPageImages tracks save/restore/transform CTM y-coordinates when tra
   assert.equal(images.length, 2);
   assert.equal(images[0].y, 670);
   assert.equal(images[1].y, 240);
+});
+
+test('rotated raster coverage uses the same coordinates as the selectable text', () => {
+  const operators = { ...ops, transform: 4 };
+  const list = { fnArray: [4, 1], argsArray: [[600, 0, 0, 400, 0, 400], ['scan']] };
+  const viewport = { width: 800, height: 600, transform: [0, 1, 1, 0, 0, 0] };
+  const rightHalf = { xPct: 50, yPct: 0, widthPct: 50, heightPct: 100 };
+  assert.equal(hasUncoveredLargeRasterImage(operators, list, viewport, [rightHalf]), false);
+  assert.equal(hasUncoveredLargeRasterImage(operators, list, viewport, [{ ...rightHalf, xPct: 0 }]), true);
 });

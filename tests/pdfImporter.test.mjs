@@ -1714,3 +1714,22 @@ test('importPdf reports monotonic whole-import percent (< 100%) across Pass 1, P
   assert.ok(scanEvents.filter(e => e.stage === 'text').every(e => e.percent <= 25));
   assert.ok(scanEvents.some(e => e.stage === 'ocr' && e.percent > 25 && e.percent <= 92));
 });
+
+test('importPdf preserves the reading order and landscape dimensions of sideways tategaki sheets', async () => {
+  const text = '春の朝、遠くの山から鳥の声が聞こえてくる。';
+  const items = [774, 759].flatMap(y => Array.from(text, (str, i) => ({
+    str, transform: [0, 10, -10, 0, 66 + 10 * i, y], width: 10, height: 10, hasEOL: true,
+  })));
+  const book = await importPdf(new ArrayBuffer(0), 'sample.pdf', {
+    numPages: 1,
+    getPage: () => ({
+      rotate: 0,
+      getViewport: ({ rotation }) => rotation === 90
+        ? { width: 842, height: 595, rotation, transform: [0, 1, 1, 0, 0, 0] }
+        : { width: 595, height: 842 },
+      getTextContent: () => ({ items }),
+    }),
+  });
+  assert.deepEqual(book.pdfLayout, { pageWidth: 842, pageHeight: 595, vertical: true, fontSize: 10 });
+  assert.equal(book.text.replace(/\s/g, ''), text.repeat(2));
+});

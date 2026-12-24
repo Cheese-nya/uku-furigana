@@ -203,8 +203,7 @@ export function ReaderPanel({
   const activePdfSource =
     book?.format === 'pdf' &&
     sourceState.bookId === book.bookId &&
-    sourceState.status === 'ready' &&
-    viewMode === 'original'
+    sourceState.status === 'ready'
       ? sourceState.source
       : null;
   const activeEpubSource =
@@ -220,7 +219,7 @@ export function ReaderPanel({
     sourceState.bookId === book.bookId &&
     (sourceState.status === 'missing' || sourceState.status === 'error'),
   );
-  const isOriginalActive = Boolean(activePdfSource || activeEpubSource);
+  const isOriginalActive = Boolean(book?.format === 'pdf' || activeEpubSource);
   const searchBookId = isOriginalActive && tocOpen ? book?.bookId : undefined;
   useEffect(() => {
     if (!searchBookId) return;
@@ -758,7 +757,7 @@ export function ReaderPanel({
     <section data-auto-reading={navigation.state} data-reader-theme={themeAttr} className="relative flex h-full min-h-0 flex-1 flex-col transition-colors">
       {!isOriginalActive && <>{!isVertical && <div className="scroll-edge fixed inset-x-0 top-0 z-10 h-[76px]" aria-hidden />}</>}
 
-      {viewMode === 'reflow' && sourceState.bookId === book.bookId && sourceState.status === 'ready' && (
+      {book.format === 'epub' && viewMode === 'reflow' && sourceState.bookId === book.bookId && sourceState.status === 'ready' && (
         <button
           type="button"
           data-testid="reader-switch-original-btn"
@@ -821,10 +820,13 @@ export function ReaderPanel({
             onLoadFailed={() => {
               setSourceState({ bookId: book.bookId, status: 'error' });
             }}
-            onSwitchToReflow={book.content ? () => setViewMode('reflow') : undefined}
             renderPageOverlay={renderPdfPageOverlay}
             t={t}
           />
+        ) : book.format === 'pdf' ? (
+          <div role="alert" className="grid min-h-[60vh] place-items-center px-6 text-center text-sm text-[var(--label-2)]">
+            {t.readerPdfLoadError}
+          </div>
         ) : activeEpubSource ? (
           <EpubOriginalReader
             ref={epubReaderRef}
@@ -1121,6 +1123,7 @@ export function ReaderPanel({
       </div>
 
       <TypographyPopover
+        fixedLayout={book.format === 'pdf'}
         autoReading={{
           mode: prefs.autoMode, speed: prefs.autoSpeed, interval: prefs.autoInterval,
           onChange: updatePrefs, sidePageTurn: prefs.sidePageTurn,

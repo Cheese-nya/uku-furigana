@@ -29,6 +29,8 @@ import {
   groupPdfTextContent,
   keepOcrOutsidePdfText,
   layoutPdfRubyPage,
+  pdfItemsInViewport,
+  pdfReadingRotation,
   pdfTextForAnnotation,
   lineForPage,
   pageForLine,
@@ -87,13 +89,13 @@ export interface PdfOriginalReaderProps {
   ) => void;
   onTapCanvas: () => void;
   onLoadFailed?: (reason: string) => void;
-  onSwitchToReflow?: () => void;
   renderPageOverlay?: (ctx: PdfPageOverlayContext) => React.ReactNode;
   t: Translations;
 }
 
 interface PdfPageLike {
-  getViewport(params: { scale: number }): {
+  rotate: number;
+  getViewport(params: { scale: number; rotation?: number }): {
     width: number;
     height: number;
     scale: number;
@@ -143,7 +145,15 @@ interface PdfJsModuleLike {
   };
 }
 
+async function readPageOrientation(page: PdfPageLike) {
+  // Text extraction can fail even when a page can still be painted.
+  const content = await page.getTextContent({ includeMarkedContent: true }).catch(() => null);
+  const rotation = content ? pdfReadingRotation(content.items, content.styles, page.rotate) : page.rotate;
+  return { content, rotation, baseVp: page.getViewport({ scale: 1, rotation }) };
+}
+
 interface PageTextState {
+  rotation: number;
   scanned: boolean;
   hasHybridScanRegion: boolean;
   groups: PdfTextGroup[];
@@ -328,7 +338,8 @@ function PdfPageView({
         pageProxyRef.current = page;
         if (cancelled) return;
 
-        const baseVp = page.getViewport({ scale: 1 });
+        const { content: textContent, rotation, baseVp } = await readPageOrientation(page);
+        if (cancelled) return;
         if (baseVp.width > 0 && baseVp.height > 0) {
           if (Math.abs(baseVp.width - rawDims.width) > 0.5 || Math.abs(baseVp.height - rawDims.height) > 0.5) {
             setRawDims({ width: baseVp.width, height: baseVp.height });
@@ -343,7 +354,7 @@ function PdfPageView({
         canvas.width = metrics.canvasWidth;
         canvas.height = metrics.canvasHeight;
 
-        const viewport = page.getViewport({ scale: metrics.scale });
+        const viewport = page.getViewport({ scale: metrics.scale, rotation });
         const transform =
           Math.abs(metrics.outputScale - 1) > 0.001
             ? [metrics.outputScale, 0, 0, metrics.outputScale, 0, 0]
@@ -377,15 +388,21 @@ function PdfPageView({
         if (renderPageOverlay) setRenderedCanvasEl(canvas);
 
         // Render native selectable TextLayer
-        const textContent = await page.getTextContent({ includeMarkedContent: true });
-        if (cancelled) return;
-
         textLayerEl.replaceChildren();
+        if (!textContent) {
+          setTextState(null);
+          return;
+        }
         const tl = new pdfjs.TextLayer({
           textContentSource: textContent,
           container: textLayerEl,
           viewport,
         });
+        // PDF.js positions spans in unrotated page space. Rotate their
+        // container as a unit so selection and measured boxes match the canvas.
+        const swapped = rotation === 90 || rotation === 270;
+        textLayerEl.style.width = (swapped ? metrics.cssHeight : metrics.cssWidth) + 'px';
+        textLayerEl.style.height = (swapped ? metrics.cssWidth : metrics.cssHeight) + 'px';
         textLayerInstRef.current = tl;
         try {
           await tl.render();
@@ -407,10 +424,11 @@ function PdfPageView({
 
         // Group text items for lookup & furigana overlay
         const grouped = groupPdfTextContent(
-          textContent.items,
+          pdfItemsInViewport(textContent.items, baseVp),
           textContent.styles,
           baseVp.width || rawDims.width,
           baseVp.height || rawDims.height,
+          rotation !== page.rotate,
         );
 
         const strItemIndices: number[] = [];
@@ -458,10 +476,11 @@ function PdfPageView({
           hasUncoveredLargeRasterImage(
             pdfjs.OPS,
             opList,
-            { width: baseVp.width || rawDims.width, height: baseVp.height || rawDims.height },
+            baseVp,
             spanCoveragePct,
           );
         const nextState: PageTextState = {
+          rotation,
           scanned,
           hasHybridScanRegion,
           groups: grouped.groups,
@@ -500,6 +519,8 @@ function PdfPageView({
     doc,
     pdfjs,
     pageNumber,
+    metrics.cssWidth,
+    metrics.cssHeight,
     metrics.canvasWidth,
     metrics.canvasHeight,
     metrics.scale,
@@ -672,15 +693,17 @@ function PdfPageView({
   };
 
   const ocrReady = textState !== null;
+  const ocrRotation = textState?.rotation;
   const filterOcrLine = useCallback((box: OcrRawBox, page: OcrPageResult) =>
     keepOcrOutsidePdfText(box, page, textState?.groups ?? []), [textState]);
   const ocrSources = useMemo<OriginalOcrSource[]>(() => ocrReady ? [{
     pageKey: `pdf:page:${pageNumber}`,
+    pageAspectRatio: rawDims.width / rawDims.height,
     async rasterize(signal) {
       const page = await doc.getPage(pageNumber);
       throwIfAborted(signal);
-      const base = page.getViewport({ scale: 1 });
-      const viewport = page.getViewport({ scale: Math.min(2.5, 1800 / Math.max(1, base.width, base.height)) });
+      const base = page.getViewport({ scale: 1, rotation: ocrRotation });
+      const viewport = page.getViewport({ rotation: ocrRotation, scale: Math.min(2.5, 1800 / Math.max(1, base.width, base.height)) });
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.ceil(viewport.width));
       canvas.height = Math.max(1, Math.ceil(viewport.height));
@@ -694,7 +717,7 @@ function PdfPageView({
         signal.removeEventListener('abort', cancel);
       }
     },
-  }] : [], [doc, pageNumber, ocrReady]);
+  }] : [], [doc, pageNumber, ocrReady, ocrRotation, rawDims.width, rawDims.height]);
 
   return (
     <div ref={setRef} data-pdf-page-wrapper={pageNumber} className="flex flex-col items-center">
@@ -719,14 +742,14 @@ function PdfPageView({
             {visibleRubyOverlays.map((ov, idx) => {
               const inlinePx = ov.vertical ? metrics.cssHeight : metrics.cssWidth;
               const crossPx = ov.vertical ? metrics.cssWidth : metrics.cssHeight;
-              const gap = 0.5;
+              const gap = ov.vertical ? 0.35 : 0.5;
               const fontSize = Math.min(
                 22,
                 ov.fontHeightPt * metrics.scale * 0.60,
                 ov.crossRoomPct * crossPx / 100 - gap * 2,
                 ov.inlineRoomPct * inlinePx / 100 * 0.96 / ov.readingWidthEm,
               );
-              if (fontSize < 5.5) return null;
+              if (fontSize < (ov.vertical ? 5 : 5.5)) return null;
               return <ruby
                 key={`${pageNumber}-${idx}-${ov.surface}`}
                 className="uku-pdf-reading"
@@ -812,7 +835,6 @@ export const PdfOriginalReader = forwardRef<PdfOriginalReaderHandle, PdfOriginal
       onLookup,
       onTapCanvas,
       onLoadFailed,
-      onSwitchToReflow,
       renderPageOverlay,
       t,
     },
@@ -913,7 +935,8 @@ export const PdfOriginalReader = forwardRef<PdfOriginalReaderHandle, PdfOriginal
 
           const firstPage = await doc.getPage(1);
           if (cancelled) return;
-          const vp = firstPage.getViewport({ scale: 1 });
+          const { baseVp: vp } = await readPageOrientation(firstPage);
+          if (cancelled) return;
           const defaultDims = {
             width: vp.width > 0 ? vp.width : 595,
             height: vp.height > 0 ? vp.height : 842,
@@ -1221,16 +1244,6 @@ export const PdfOriginalReader = forwardRef<PdfOriginalReaderHandle, PdfOriginal
             {zoomMode === 'fit-page' ? t.readerPdfZoomFitPage : t.readerPdfZoomFitWidth}
           </button>
           <div ref={setOcrControls} />
-          {onSwitchToReflow && (
-            <button
-              type="button"
-              data-testid="reader-switch-reflow-btn"
-              onClick={onSwitchToReflow}
-              className="h-7 rounded-full px-2 font-medium text-[var(--label-2)] hover:bg-[var(--item-hover)] hover:text-[var(--label)]"
-            >
-              {t.readerReflowView}
-            </button>
-          )}
         </div>
 
         {pageNumbers.map(pageNum => (

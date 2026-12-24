@@ -1,10 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
-import type { BatchFileItem, ExportFormat } from '../components/BatchProcessingPanel';
+import { batchSourceName, resolveBatchExportFormat, type BatchExportFormat } from '../utils/batchExport';
+import type { BatchFileItem } from '../components/BatchProcessingPanel';
 import type { useFuriganaWorker } from './useFuriganaWorker';
 import type { ScriptLine } from '../utils/furigana';
-import { generateSRT, type SrtCue } from '../utils/srt';
+import { generateMarkdown, generateSRT, generateVTT, type SrtCue } from '../utils/srt';
 import { importTextScript, scriptSourceFormat, withLfLineKeys } from '../utils/inlineRuby';
 import { cleanScriptTitle, importDocx } from '../utils/docxImporter';
 import type { RubyOverride } from '../utils/rubyOverrides';
@@ -59,7 +60,7 @@ export function useBatchProcessing({
   // Batch File Processing State
   const [batchFiles, setBatchFiles] = useState<BatchFileItem[]>([]);
   const [isBatchProcessing, setIsBatchProcessing] = useState<boolean>(false);
-  const [batchTargetFormat, setBatchTargetFormat] = useState<ExportFormat>('docx');
+  const [batchTargetFormat, setBatchTargetFormat] = useState<BatchExportFormat>('docx');
   const [batchSaveMode, setBatchSaveMode] = useState<BatchSaveMode>('zip');
   const [alsoSaveToLibrary, setAlsoSaveToLibrary] = useState(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -102,7 +103,7 @@ export function useBatchProcessing({
       .map(f => ({
         id: Math.random().toString(36).substring(2, 9),
         file: f,
-        name: f.name,
+        name: batchSourceName(f),
         size: f.size,
         status: 'pending',
         progress: 0,
@@ -140,7 +141,7 @@ export function useBatchProcessing({
 
   // Execute Batch Processing on Queue
   // 全部导出 picks the format at click time (no separate format setting in the UI).
-  const processBatchQueue = async (format: ExportFormat = batchTargetFormat) => {
+  const processBatchQueue = async (target: BatchExportFormat = batchTargetFormat) => {
     if (batchFiles.length === 0 || isBatchProcessing || isKuromojiLoading || !correctionsReady) return;
 
     let effectiveMode: BatchSaveMode = batchSaveMode;
@@ -303,7 +304,8 @@ export function useBatchProcessing({
         }
         updateItemProgress(85);
 
-        // Generate output based on target format
+        const sourceFormat = libraryBook?.format ?? detectedFormat ?? scriptSourceFormat(item.name);
+        const format = resolveBatchExportFormat(target, sourceFormat, item.name);
         let outputBlob: Blob;
         if (format === 'docx') {
           outputBlob = await buildDocxBlob(parsedLines, { title: itemTitle, baseFontSize: fontSize, rubyFontSize, lineSpacing, translations, cover });
@@ -312,17 +314,20 @@ export function useBatchProcessing({
         } else if (format === 'pdf') {
           outputBlob = await buildPdfBlob(parsedLines, { title: itemTitle, baseFontSize: fontSize, rubyFontSize, lineSpacing, layout: pdfLayout, translations, cover, chapters: exportChapters });
         } else {
-          const textOutput = format === 'srt'
-            ? generateSRT(parsedLines, importedCues, translations)
-            : generateTextContent(parsedLines, 'txt', true, translations);
-          const mime = format === 'srt' ? 'application/x-subrip' : 'text/plain';
-          outputBlob = new Blob([textOutput], { type: mime });
+          const textOutputs = {
+            srt: { type: 'application/x-subrip', generate: () => generateSRT(parsedLines, importedCues, translations) },
+            vtt: { type: 'text/vtt', generate: () => generateVTT(parsedLines, importedCues, translations) },
+            md: { type: 'text/markdown', generate: () => generateMarkdown(parsedLines, translations) },
+            txt: { type: 'text/plain', generate: () => generateTextContent(parsedLines, 'txt', true, translations) },
+          };
+          const output = textOutputs[format];
+          outputBlob = new Blob([output.generate()], { type: output.type });
         }
 
         updateItemProgress(93);
 
-        const outExt = format;
-        const outName = `${cleanScriptTitle(itemTitle) || 'japanese_script'}.${outExt}`;
+        const stem = target === 'original' && item.file ? cleanedFileName : '';
+        const outName = `${stem || cleanScriptTitle(itemTitle) || 'japanese_script'}.${format}`;
 
         if (alsoSaveToLibrary && !item.bookId) {
           // A book taken from the library is already saved: never write it back.

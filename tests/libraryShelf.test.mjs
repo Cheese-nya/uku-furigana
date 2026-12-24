@@ -8,8 +8,18 @@ const source = readFileSync(
   'utf8',
 );
 
-test('备份、维护与示例恢复入口已从台本库移除', () => {
-  for (const removed of ['libraryMaintenanceMenu', 'libraryExportBackup', 'libraryImportBackup', 'onExportBackup', 'onImportBackup', 'onResetStarterBooks', 'application/json']) {
+test('台本库提供本地 JSON 备份与合并，保留导入错误提示', () => {
+  const page = readFileSync(fileURLToPath(new URL('../app/page.tsx', import.meta.url)), 'utf8');
+  assert.match(page, /onExportBackup=\{exportLibraryJson\}/);
+  assert.match(page, /onImportBackup=\{importLibraryJson\}/);
+  assert.ok(source.includes('t.libraryExportBackup') && source.includes('void onExportBackup()'));
+  assert.ok(source.includes('t.libraryImportBackup') && source.includes('await onImportBackup(file)'));
+  assert.ok(source.includes('accept="application/json,.json"'));
+  assert.ok(source.includes('role="alert"') && source.includes('t.libraryBackupImportFailedNotice'));
+});
+
+test('台本库不显示维护与示例恢复入口', () => {
+  for (const removed of ['libraryMaintenanceMenu', 'onResetStarterBooks']) {
     assert.equal(source.includes(removed), false, `LibraryPanel must not contain ${removed}`);
   }
 });

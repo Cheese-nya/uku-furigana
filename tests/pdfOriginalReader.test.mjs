@@ -15,6 +15,8 @@ const {
   computePdfRubyOverlays,
   layoutPdfRubyPage,
   pdfTextForAnnotation,
+  pdfReadingRotation,
+  pdfItemsInViewport,
 } = loadTypescript('../app/utils/pdfReaderUtils.ts');
 
 test('computePdfPageLayout handles fit-width, fit-page, zoom clamping, DPR cap, and maxCanvasDim', () => {
@@ -323,4 +325,40 @@ test('PDF OCR keeps image text while removing parts already covered by selectabl
   );
   assert.ok(scaledOverlay.length > 0 && scaledOverlay[0].ruby === 'もの');
   assert.ok(scaledOverlay[0].widthPct > 30, 'widthPct reflects sourceInline scaled size');
+});
+
+test('sideways print sheets rotate as a unit and retain vertical compound readings across EOL glyphs', () => {
+  const column = (text, y) => Array.from(text, (str, index) => ({
+    str, fontName: 'jp', width: 10, height: 10, hasEOL: true,
+    transform: [0, 10, -10, 0, 66 + index * 10, y],
+  }));
+  const items = [...column('暗い中、心臓の音が聞こえる。', 774), ...column('青空', 759)];
+  const styles = { jp: { vertical: false } };
+  assert.equal(pdfReadingRotation(items, styles), 90);
+  const upright = pdfItemsInViewport(items, { height: 595, transform: [0, 1, 1, 0, 0, 0] });
+  assert.equal(items[0].transform[4], 66, 'source coordinates stay intact');
+  assert.equal(upright[0].transform[4], 774);
+  assert.equal(upright[0].transform[5], 529);
+  assert.equal(pdfReadingRotation(upright, styles), 0);
+  const { groups } = groupPdfTextContent(upright, styles, 842, 595, true);
+  assert.deepEqual(groups.map(group => group.text), ['暗い中、心臓の音が聞こえる。', '青空']);
+  assert.ok(groups.every(group => group.vertical));
+  const [reading] = layoutPdfRubyPage(groups, [{ tokens: [
+    { surface: '暗い中、' }, { surface: '心臓', hasKanji: true, ruby: 'しんぞう' }, { surface: 'の音が聞こえる。' },
+  ] }]);
+  assert.equal(reading.vertical, true);
+  assert.ok(reading.crossAnchorPct > reading.xPct);
+  assert.ok(Math.abs(reading.inlineCenterPct * 5.95 - 107.5) < 0.1);
+
+  assert.equal(pdfReadingRotation(items, { jp: { vertical: true } }), 0);
+  assert.equal(pdfReadingRotation(items, styles, 90), 90);
+  assert.equal(pdfReadingRotation(items, styles, 270), 270);
+  assert.equal(pdfReadingRotation(items.slice(0, 6), styles), 0);
+  assert.equal(pdfReadingRotation([...items, { str: 'ordinary horizontal body text' }], styles), 0);
+  const reverse = items.map(({ transform: [, , , , x, y], ...rest }) =>
+    ({ ...rest, transform: [0, -10, 10, 0, 595 - x, 842 - y] }));
+  assert.equal(pdfReadingRotation(reverse, styles), 270);
+  const cropped = pdfItemsInViewport(reverse, { height: 595, transform: [0, -1, -1, 0, 842, 595] });
+  assert.equal(cropped[0].transform[4], 774);
+  assert.equal(cropped[0].transform[5], 529);
 });

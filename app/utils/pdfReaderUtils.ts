@@ -213,6 +213,78 @@ export interface PdfRawTextItem {
   fontName?: string;
 }
 
+// Some print PDFs place each upright Japanese glyph sideways on a portrait
+// sheet. Only correct a dominant run of individually positioned glyphs whose
+// advance becomes downward. A rotated caption or vertical font is insufficient.
+export function pdfReadingRotation(
+  items: PdfRawTextItem[],
+  styles: Record<string, { vertical?: boolean }> | undefined,
+  declared = 0,
+): number {
+  if (declared !== 0) return declared;
+  let total = 0;
+  let japanese = 0;
+  let forward = 0;
+  let backward = 0;
+  let previous: number[] | undefined;
+  for (const item of items) {
+    const text = item.str?.trim();
+    if (!text) continue;
+    total += text.length;
+    const tr = item.transform;
+    if (!tr || (item.fontName && styles?.[item.fontName]?.vertical) ||
+        !JAPANESE_COLUMN_GLYPH_RE.test(text) || Math.abs(tr[1]) < 1 ||
+        Math.abs(tr[0]) > Math.abs(tr[1]) * 0.1) {
+      previous = undefined;
+      continue;
+    }
+    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) japanese++;
+    if (previous && previous[1] * tr[1] > 0) {
+      const step = (tr[4] - previous[4]) / tr[1];
+      if (step > 0.5 && step < 1.6 && Math.abs(tr[5] - previous[5]) < Math.abs(tr[1]) * 0.35) {
+        if (tr[1] > 0) forward++;
+        else backward++;
+      }
+    }
+    previous = tr;
+  }
+  if (japanese < 4) return declared;
+  const threshold = Math.max(8, total * 0.5);
+  return forward >= threshold ? 90 : backward >= threshold ? 270 : declared;
+}
+
+// Apply the scale-1 PDF.js viewport (including the crop origin), then flip
+// back to the bottom-left coordinate system used by the importer and grouper.
+export function pdfLayoutMatrix(viewport: { height: number; transform?: number[] }): [number, number, number, number, number, number] {
+  if (!viewport.transform) return [1, 0, 0, 1, 0, 0];
+  const [a, b, c, d, e, f] = viewport.transform;
+  return [a, -b, c, -d, e, viewport.height - f];
+}
+
+export function pdfItemsInViewport<T extends PdfRawTextItem>(
+  items: T[],
+  viewport: { height: number; transform?: number[] } | null,
+): T[] {
+  if (!viewport?.transform) return items;
+  const [a, b, c, d, e, f] = pdfLayoutMatrix(viewport);
+  if (a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0) return items;
+  const scale = Math.hypot(a, b);
+  return items.map(item => {
+    if (!item.transform) return item;
+    const [u, v, w, z, x, y] = item.transform;
+    return {
+      ...item,
+      transform: [
+        a * u + c * v, b * u + d * v,
+        a * w + c * z, b * w + d * z,
+        a * x + c * y + e, b * x + d * y + f,
+      ],
+      width: item.width === undefined ? undefined : item.width * scale,
+      height: item.height === undefined ? undefined : item.height * scale,
+    };
+  });
+}
+
 export interface PdfTextSpanMeta {
   itemIndex: number;
   text: string;
@@ -339,7 +411,7 @@ export function keepOcrOutsidePdfText(
 
 const ASCII_WORD_END_RE = /[A-Za-z0-9]$/;
 const ASCII_WORD_START_RE = /^[A-Za-z0-9]/;
-const JAPANESE_COLUMN_GLYPH_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}、。ー「」『』！？]$/u;
+const JAPANESE_COLUMN_GLYPH_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}０-９、。ー「」『』！？]$/u;
 
 // Some upright tategaki fonts are embedded as individually positioned horizontal
 // glyphs. PDF.js marks each of those glyphs as its own line.
@@ -380,6 +452,7 @@ export function groupPdfTextContent(
   styles: Record<string, { vertical?: boolean }> | undefined,
   pageWidthPt: number,
   pageHeightPt: number,
+  sidewaysColumns = false,
 ): {
   groups: PdfTextGroup[];
   spanMetaByItemIndex: Map<number, PdfTextSpanMeta>;
@@ -419,7 +492,8 @@ export function groupPdfTextContent(
     const yBottomPt = tr[5];
     const styleVertical = Boolean(item.fontName && styles?.[item.fontName]?.vertical);
     const rotatedVertical = Math.abs(tr[1]) > Math.abs(tr[0]) * 1.5;
-    const isVertSpan = styleVertical || rotatedVertical || columnGlyphs.has(i);
+    const isVertSpan = styleVertical || rotatedVertical || columnGlyphs.has(i) ||
+      (sidewaysColumns && Array.from(text.trim()).length === 1);
 
     const rawW = typeof item.width === 'number' && item.width > 0 ? item.width : 0;
     const widthPt = isVertSpan ? Math.max(fontHeightPt, rawW || fontHeightPt) : Math.max(fontHeightPt * 0.35, rawW);
@@ -439,7 +513,8 @@ export function groupPdfTextContent(
       const isColStepDown =
         Math.abs(xPt - prevX) <= refFontH * 0.6 &&
         prevYBottom - yBottomPt > refFontH * 0.25 &&
-        prevYBottom - yBottomPt < refFontH * 3.0;
+        // A full blank cell separates speaker labels from dialogue.
+        prevYBottom - yBottomPt < refFontH * (sidewaysColumns ? 1.65 : 3.0);
 
       if (currentGroup.vertical || isVertSpan || (isColStepDown && text.trim().length <= 2 && currentGroup.spans[currentGroup.spans.length - 1].text.trim().length <= 2)) {
         if (isColStepDown) {
@@ -684,22 +759,30 @@ export function layoutPdfRubyPage(groups: PdfTextGroup[], lines: ScriptLine[]): 
     }).sort((a, b) => a.center - b.center);
 
     return readings.flatMap(({ overlay, start, end, near, far, center }, index) => {
-      const inlineRoomPct = Math.min(
-        (end - start) * 1.6,
-        2 * (center - lineStart),
-        2 * (lineEnd - center),
+      // A vertical label may be a single isolated glyph. Let its reading
+      // extend into blank cells, stopping halfway to the next label.
+      let inlineRoomPct = Math.min(
+        (end - start) * (vertical ? 2 : 1.6),
+        2 * (center - (vertical ? 0 : lineStart)),
+        2 * ((vertical ? 100 : lineEnd) - center),
         center - (readings[index - 1]?.center ?? -Infinity),
         (readings[index + 1]?.center ?? Infinity) - center,
       );
       // A small inset accounts for the font's side bearings above and below its ink.
-      const crossAnchor = near - (near - far) * 0.07;
+      const inset = vertical ? 0.04 : 0.07;
+      const crossAnchor = near - (near - far) * inset;
       let limit = vertical ? 100 : 0;
       const inlineStart = center - inlineRoomPct / 2;
       const inlineEnd = center + inlineRoomPct / 2;
       for (const neighbor of vertical ? axes.vertical : axes.horizontal) {
-        if (neighbor.groupIndex === group.groupIndex || neighbor.near <= near ||
-          neighbor.start >= inlineEnd || neighbor.end <= inlineStart) continue;
-        limit = Math.min(limit, neighbor.far + (neighbor.near - neighbor.far) * 0.07);
+        if (neighbor.groupIndex === group.groupIndex) continue;
+        if (vertical && Math.abs(neighbor.near - near) < (near - far) * 0.35) {
+          const distance = Math.max(neighbor.start - center, center - neighbor.end);
+          if (distance > 0) inlineRoomPct = Math.min(inlineRoomPct, distance + (end - start) / 2);
+          continue;
+        }
+        if (neighbor.near <= near || neighbor.start >= inlineEnd || neighbor.end <= inlineStart) continue;
+        limit = Math.min(limit, neighbor.far + (neighbor.near - neighbor.far) * inset);
       }
       const crossRoomPct = limit - crossAnchor;
       if (crossRoomPct <= 0 || inlineRoomPct <= 0) return [];

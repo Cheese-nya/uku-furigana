@@ -366,7 +366,7 @@ class ReadLogTailTest(unittest.TestCase):
 
     def test_returns_only_the_tail_of_a_large_file(self):
         lines = [f'line {index:05d} ' + 'x' * 90 for index in range(2000)]
-        self.path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        self.path.write_bytes(('\n'.join(lines) + '\n').encode('utf-8'))
         tail = launcher.read_log_tail(self.path, limit=1024)
         self.assertLessEqual(len(tail.encode('utf-8')), 1024)
         self.assertTrue(tail.endswith(lines[-1] + '\n'))

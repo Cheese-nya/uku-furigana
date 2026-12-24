@@ -85,7 +85,7 @@ Reading Tools can also import your own Yomitan ZIP (JMnedict, Pixiv, Meikyou and
 
 ### Library and reader
 
-Imported scripts, novels, and subtitles live in a library that remembers your corrections by content, so renaming a title never loses them. Three samples are built in (a dubbing script and two public-domain novels). The reader adjusts font and size, toggles furigana, and supports vertical writing.
+Imported scripts, novels, and subtitles live in a library that remembers your corrections by content, so renaming a title never loses them. Three samples are built in (a dubbing script and two public-domain novels). Text books support font and size controls, optional furigana and vertical writing. PDFs retain their original pages with zoom and furigana overlays. The library supports JSON backups. Keep source files separately.
 
 <p align="center">
   <img src="docs/images/library.png" alt="Library: shelf with categories, search, and sorting" width="850" />
@@ -97,11 +97,15 @@ Imported scripts, novels, and subtitles live in a library that remembers your co
 
 ### Batch processing
 
-Drop in several `.txt`, `.srt`, or `.docx` files, annotate them in parallel, then export them all in one format.
+Annotate mixed documents in a batch and choose **Original format** under **Export all** to download the results in one archive. Exported PDFs are regenerated and may differ in layout.
 
 <p align="center">
   <img src="docs/images/batch.png" alt="Batch processing: file queue and export format picker" width="850" />
 </p>
+
+### Gemini translation and reading review
+
+Open **Settings → Translation & Lookup → LLM API**, choose Gemini, enter a [Google AI Studio](https://aistudio.google.com/apikey) key and test the selected model. Requests go directly from your device to Google.
 
 ### Dark mode and phones
 

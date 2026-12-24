@@ -1,7 +1,8 @@
+import { GEMINI_BASE_URL, listGeminiModels } from './gemini';
 import { logEvent } from './appLog';
 import { translateLlm, type LlmSettings, type TranslationTarget } from './translation';
 
-/** OpenAI-compatible translation platforms offered as presets (mockup v3.2). */
+/** Translation platforms offered as presets (mockup v3.2). */
 export interface AiProvider {
   id: string;
   name: string;
@@ -37,9 +38,9 @@ export const AI_PROVIDERS: AiProvider[] = [
     note: { zh: '名称带 :free 的模型免费，可用账号一键登录', en: 'Models ending in :free cost nothing; sign in with one click' },
   },
   {
-    id: 'gemini', name: 'Gemini', nameEn: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash',
+    id: 'gemini', name: 'Gemini', nameEn: 'Gemini', baseUrl: GEMINI_BASE_URL, model: 'gemini-flash-latest',
     keyUrl: 'https://aistudio.google.com/apikey', direct: false,
-    note: { zh: 'Flash 系列有免费额度', en: 'Free quota on the Flash models' },
+    note: { zh: 'Google 原生 API，使用 Google AI Studio 的 API Key', en: 'Native Google API. Use a Google AI Studio API key.' },
   },
   {
     id: 'groq', name: 'Groq', nameEn: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'openai/gpt-oss-20b',
@@ -88,7 +89,7 @@ export function modelPrice(providerId: string, id: string, pricing?: { prompt?: 
   switch (providerId) {
     case 'siliconflow': return /^(?:Pro|LoRA)\//.test(id) ? 'paid' : SILICONFLOW_FREE.test(id) ? 'free' : 'unknown';
     case 'groq': return 'quota';
-    case 'gemini': return /flash/i.test(id) ? 'quota' : 'paid';
+    case 'gemini': return 'unknown'; // The native model catalog does not include billing tiers.
     case 'deepseek': return 'paid';
     default: return 'unknown';
   }
@@ -107,6 +108,11 @@ export async function listModels(llm: LlmSettings, fetchImpl: typeof fetch = fet
   let body: { data?: { id?: unknown; pricing?: { prompt?: unknown; completion?: unknown }; architecture?: { output_modalities?: unknown }; output_modalities?: unknown; active?: unknown }[] };
   try {
     const key = llm.apiKey.trim();
+    if (llm.provider === 'gemini') {
+      const ids = await listGeminiModels(key, fetchImpl, controller.signal);
+      return ids.filter(id => !NOT_CHAT.test(id)).map(id => ({ id, price: modelPrice('gemini', id) }))
+        .sort((a, b) => a.id.localeCompare(b.id));
+    }
     const response = await fetchImpl(`${trimSlash(llm.baseUrl)}/models`, {
       headers: key ? { Authorization: `Bearer ${key}` } : {},
       signal: controller.signal,
@@ -129,7 +135,6 @@ export async function listModels(llm: LlmSettings, fetchImpl: typeof fetch = fet
   const models: ModelInfo[] = [];
   for (const model of body?.data ?? []) {
     if (typeof model.id !== 'string') continue;
-    // Gemini lists "models/gemini-…"; the chat endpoint takes the bare name.
     const id = model.id.replace(/^models\//, '');
     // OpenRouter nests the output modalities under architecture, Groq puts them on the model.
     const outputs = model.architecture?.output_modalities ?? model.output_modalities;

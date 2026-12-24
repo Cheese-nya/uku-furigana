@@ -190,7 +190,7 @@ export default function DubbingStudioApp() {
   const {
     libraryDb, setLibraryDb, libraryDbRef, activeBook, editorBook, setEditorBookId, markEditorSource, libraryBooks, libraryFolders, handleCreateFolder, handleRenameFolder, handleDeleteFolder, handleMoveBook,
     libraryToast, setLibraryToast, importToast, setImportToast,
-    loadBookIntoWorkspace, handleSaveToLibrary, importLibraryFiles, createOrUpdateBook,
+    loadBookIntoWorkspace, handleSaveToLibrary, importLibraryFiles, createOrUpdateBook, exportLibraryJson, importLibraryJson,
     importReview, resolveImportReview,
     handleToggleFavorite, handleUpdateBookMetadata,
     handleImportPixivNovel, handleDeleteBook, handleReaderProgress, handleAddBookmark, handleRemoveBookmark,
@@ -1177,6 +1177,8 @@ export default function DubbingStudioApp() {
             onOpenInReader={book => loadBookIntoWorkspace(book, 'reader')}
             onOpenInEditor={book => loadBookIntoWorkspace(book, 'editor')}
             onImportFiles={importLibraryFiles}
+            onExportBackup={exportLibraryJson}
+            onImportBackup={importLibraryJson}
             onImportPixivNovel={handleImportPixivNovel}
             onOpenPixivAccount={() => setPixivAccountOpen(true)}
             onCreateOrUpdateBook={input => { void createOrUpdateBook(input); }}

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { inflateSync } from 'node:zlib';
 import { PDFArray, PDFDocument } from 'pdf-lib';
@@ -10,7 +11,7 @@ const { buildPdfBlob } = loadTypescript('../app/utils/pdfExporter.ts');
 const { subsetFont } = loadTypescript('../app/utils/fontSubset.ts');
 const TINY_PNG_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
-const root = new URL('../', import.meta.url).pathname;
+const root = fileURLToPath(new URL('../', import.meta.url));
 
 function withFontFetch(fn, fetchedUrls = []) {
   const originalFetch = globalThis.fetch;

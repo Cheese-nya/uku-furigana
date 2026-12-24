@@ -11,6 +11,7 @@ import { READER_LINE_HEIGHT_MAX, READER_LINE_HEIGHT_MIN, type ReaderContentWidth
 type RubyMode = 'hiragana' | 'katakana' | 'romaji';
 
 export interface TypographyPopoverProps {
+  fixedLayout?: boolean;
   open: boolean;
   onClose: () => void;
   anchor: HTMLElement | null;
@@ -117,7 +118,7 @@ function Group({ label, value, children }: { label: string; value?: string; chil
 
 /** Mockup "排版" popover: ruby mode (phones), font, size, show-ruby switch. */
 export function TypographyPopover({
-  open, onClose, anchor, placement, fontFamily, onFontFamilyChange, fontSize, onFontSizeChange, minFontSize = 14, maxFontSize = 26,
+  open, onClose, anchor, placement, fixedLayout, fontFamily, onFontFamilyChange, fontSize, onFontSizeChange, minFontSize = 14, maxFontSize = 26,
   showRuby, onShowRubyChange, rubyType, onRubyTypeChange, writingMode, onWritingModeChange,
   readerTheme, onReaderThemeChange, lineHeight, onLineHeightChange, contentWidth, onContentWidthChange,
   aiReview, bilingual, floatingTranslation, autoReading, t,
@@ -160,83 +161,85 @@ export function TypographyPopover({
           />
         </Group>
       )}
-      {writingMode && onWritingModeChange && (
-        <Group label={t.writingModeShort}>
+      {!fixedLayout && <>
+        {writingMode && onWritingModeChange && (
+          <Group label={t.writingModeShort}>
+            <LiquidSelector
+              variant="solid"
+              className={SEG}
+              role="radiogroup"
+              ariaLabel={t.writingModeShort}
+              testId="reader-writing-mode-toggle"
+              value={writingMode}
+              onChange={onWritingModeChange}
+              options={[
+                { value: 'horizontal', label: t.writingModeHorizontal },
+                { value: 'vertical', label: t.writingModeVertical },
+              ]}
+            />
+          </Group>
+        )}
+        <Group label={t.fontLabel}>
           <LiquidSelector
             variant="solid"
             className={SEG}
             role="radiogroup"
-            ariaLabel={t.writingModeShort}
-            testId="reader-writing-mode-toggle"
-            value={writingMode}
-            onChange={onWritingModeChange}
+            ariaLabel={t.fontLabel}
+            value={fontFamily}
+            onChange={onFontFamilyChange}
             options={[
-              { value: 'horizontal', label: t.writingModeHorizontal },
-              { value: 'vertical', label: t.writingModeVertical },
+              { value: 'serif', label: t.fontMinchoShort },
+              { value: 'sans', label: t.fontGothicShort },
             ]}
           />
         </Group>
-      )}
-      <Group label={t.fontLabel}>
-        <LiquidSelector
-          variant="solid"
-          className={SEG}
-          role="radiogroup"
-          ariaLabel={t.fontLabel}
-          value={fontFamily}
-          onChange={onFontFamilyChange}
-          options={[
-            { value: 'serif', label: t.fontMinchoShort },
-            { value: 'sans', label: t.fontGothicShort },
-          ]}
-        />
-      </Group>
-      <Group label={t.fontSizeLabel} value={`${size} px`}>
-        <input
-          type="range"
-          min={minFontSize}
-          max={maxFontSize}
-          step={1}
-          value={size}
-          aria-label={t.fontSizeLabel}
-          aria-valuetext={`${size} px`}
-          data-testid="font-size-slider"
-          onChange={event => onFontSizeChange(Number(event.target.value))}
-          className="w-full accent-[var(--label)]"
-        />
-      </Group>
-      {lineHeight !== undefined && onLineHeightChange && (
-        <Group label={t.readerLineHeightLabel} value={lineHeight.toFixed(1)}>
+        <Group label={t.fontSizeLabel} value={`${size} px`}>
           <input
             type="range"
-            min={READER_LINE_HEIGHT_MIN}
-            max={READER_LINE_HEIGHT_MAX}
-            step={0.1}
-            value={lineHeight}
-            aria-label={t.readerLineHeightLabel}
-            aria-valuetext={lineHeight.toFixed(1)}
-            onChange={event => onLineHeightChange(Number(event.target.value))}
+            min={minFontSize}
+            max={maxFontSize}
+            step={1}
+            value={size}
+            aria-label={t.fontSizeLabel}
+            aria-valuetext={`${size} px`}
+            data-testid="font-size-slider"
+            onChange={event => onFontSizeChange(Number(event.target.value))}
             className="w-full accent-[var(--label)]"
           />
         </Group>
-      )}
-      {writingMode !== 'vertical' && contentWidth && onContentWidthChange && (
-        <Group label={t.readerWidthLabel}>
-          <LiquidSelector
-            variant="solid"
-            className={SEG}
-            role="radiogroup"
-            ariaLabel={t.readerWidthLabel}
-            value={contentWidth}
-            onChange={onContentWidthChange}
-            options={[
-              { value: 'narrow', label: t.readerWidthNarrow },
-              { value: 'medium', label: t.readerWidthMedium },
-              { value: 'wide', label: t.readerWidthWide },
-            ]}
-          />
-        </Group>
-      )}
+        {lineHeight !== undefined && onLineHeightChange && (
+          <Group label={t.readerLineHeightLabel} value={lineHeight.toFixed(1)}>
+            <input
+              type="range"
+              min={READER_LINE_HEIGHT_MIN}
+              max={READER_LINE_HEIGHT_MAX}
+              step={0.1}
+              value={lineHeight}
+              aria-label={t.readerLineHeightLabel}
+              aria-valuetext={lineHeight.toFixed(1)}
+              onChange={event => onLineHeightChange(Number(event.target.value))}
+              className="w-full accent-[var(--label)]"
+            />
+          </Group>
+        )}
+        {writingMode !== 'vertical' && contentWidth && onContentWidthChange && (
+          <Group label={t.readerWidthLabel}>
+            <LiquidSelector
+              variant="solid"
+              className={SEG}
+              role="radiogroup"
+              ariaLabel={t.readerWidthLabel}
+              value={contentWidth}
+              onChange={onContentWidthChange}
+              options={[
+                { value: 'narrow', label: t.readerWidthNarrow },
+                { value: 'medium', label: t.readerWidthMedium },
+                { value: 'wide', label: t.readerWidthWide },
+              ]}
+            />
+          </Group>
+        )}
+      </>}
       <div className="flex items-center justify-between px-3 py-2 font-medium">
         {t.showRubyLabel}
         <button type="button" role="switch" aria-checked={showRuby} aria-label={t.showRubyLabel} className="switch" onClick={() => onShowRubyChange(!showRuby)}>

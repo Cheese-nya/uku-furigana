@@ -6,6 +6,7 @@ import { GlassPopover, PopoverItem, PopoverSeparator } from './glass/GlassPopove
 import { ExportTranslationOptions } from './ExportTranslationOptions';
 import { Modal } from './Modal';
 import { IconBooks, IconCheck, IconDoc, IconPlus, IconSearch, IconStack } from './glass/icons';
+import type { BatchExportFormat } from '../utils/batchExport';
 import type { BookItem } from '../utils/libraryDatabase';
 import type { Translations } from '../utils/i18n';
 import type { TranslationSettings } from '../utils/translation';
@@ -25,7 +26,7 @@ export interface BatchFileItem {
   error?: string;
 }
 
-export type ExportFormat = 'docx' | 'srt' | 'txt' | 'epub' | 'pdf';
+export type ExportFormat = BatchExportFormat;
 
 interface BatchProcessingPanelProps {
   fileInputRef: React.RefObject<HTMLInputElement | null>;
@@ -63,6 +64,9 @@ export function BatchProcessingPanel({
   const [dragOver, setDragOver] = useState(false);
   const dragDepthRef = useRef(0);
   const canExport = batchFiles.some(file => file.status === 'pending') && !isBatchProcessing && !isKuromojiLoading && correctionsReady;
+  const hasImage = batchFiles.some(item =>
+    item.file?.type.startsWith('image/') || /\.(?:image|png|jpe?g|webp|bmp|gif)$/i.test(item.name),
+  );
   const queuedBookIds = useMemo(() => new Set(batchFiles.map(file => file.bookId).filter((bookId): bookId is string => !!bookId)), [batchFiles]);
   const visibleBooks = useMemo(() => {
     const needle = libraryQuery.trim().toLowerCase();
@@ -204,6 +208,14 @@ export function BatchProcessingPanel({
           engineLabel={translationEngineLabel}
           t={t}
         />
+        <PopoverSeparator />
+        <PopoverItem
+          icon={<IconStack size={17} />}
+          detail={hasImage ? t.batchImageAsText : undefined}
+          onClick={() => { setExportOpen(false); processBatchQueue('original'); }}
+        >
+          {t.batchOriginalFormat}
+        </PopoverItem>
         <PopoverSeparator />
         {(['txt', 'srt', 'docx', 'epub', 'pdf'] as const).map(format => (
           <PopoverItem key={format} icon={<IconDoc size={17} />} onClick={() => { setExportOpen(false); processBatchQueue(format); }}>

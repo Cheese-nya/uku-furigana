@@ -49,7 +49,7 @@ import {
   type PdfImageItem,
   type PdfImagePageLike,
 } from './pdfImageExtractor';
-import { groupPdfTextContent, keepOcrOutsidePdfText } from './pdfReaderUtils';
+import { groupPdfTextContent, keepOcrOutsidePdfText, pdfItemsInViewport, pdfReadingRotation } from './pdfReaderUtils';
 import { sanitizeText } from './textSanitize';
 
 export interface PdfTextItem {
@@ -74,14 +74,17 @@ export interface PdfTextContentLike {
 }
 
 export interface PdfViewportLike {
+  rotation?: number;
+  transform?: number[];
   width: number;
   height: number;
 }
 
 export interface PdfPageLike extends PdfImagePageLike {
   getTextContent(params?: { includeMarkedContent?: boolean }): Promise<PdfTextContentLike> | PdfTextContentLike;
+  rotate?: number;
   /** Optional: fake loaders in tests only provide getTextContent, so a missing viewport skips the layout. */
-  getViewport?(params: { scale: number }): PdfViewportLike;
+  getViewport?(params: { scale: number; rotation?: number }): PdfViewportLike;
   /** Release the page's decoded images once its text and illustrations are extracted. */
   cleanup?(): void;
 }
@@ -230,13 +233,13 @@ function positive(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
-/** Page size of the first page, or null when the loader exposes no usable viewport. */
-function readPageSize(page: PdfPageLike): { width: number; height: number } | null {
+/** Scale-1 page geometry, or null when the loader exposes no usable viewport. */
+function readPageSize(page: PdfPageLike, rotation?: number): PdfViewportLike | null {
   try {
-    const viewport = page.getViewport?.({ scale: 1 });
+    const viewport = page.getViewport?.({ scale: 1, rotation });
     if (!viewport) return null;
     return positive(viewport.width) && positive(viewport.height)
-      ? { width: viewport.width, height: viewport.height }
+      ? { width: viewport.width, height: viewport.height, rotation: viewport.rotation, transform: viewport.transform }
       : null;
   } catch {
     return null;
@@ -626,7 +629,7 @@ function emptyPdfOcrPageResult(pageIndex: number): OcrPageResult {
 
 async function probePdfPageScanStatus(
   page: PdfPageLike,
-  pageSize: { width: number; height: number },
+  pageSize: PdfViewportLike,
   textCoverageBoxesPct: ReadonlyArray<{ xPct: number; yPct: number; widthPct: number; heightPct: number }>,
   options: PdfImportOptions,
 ): Promise<{ hasImageOp: boolean; invisibleTranscript: boolean; hasUncoveredImage: boolean } | null> {
@@ -673,6 +676,7 @@ async function probePdfPageScanStatus(
 async function defaultOcrPageRenderer(
   page: PdfPageLike,
   maxLongSide: number,
+  rotation?: number,
 ): Promise<{ width: number; height: number; canvas?: HTMLCanvasElement } | null> {
   if (typeof document === 'undefined' || !page.getViewport) return null;
   const renderable = page as PdfPageLike & {
@@ -683,14 +687,14 @@ async function defaultOcrPageRenderer(
     }) => Promise<void> | { promise: Promise<void> };
   };
   if (typeof renderable.render !== 'function') return null;
-  const base = page.getViewport({ scale: 1 });
+  const base = page.getViewport({ scale: 1, rotation });
   const longSide = Math.max(base.width, base.height, 1);
   const effectiveMaxLongSide =
     maxLongSide >= MAX_OCR_LONG_SIDE && base.width > base.height * OCR_SPREAD_ASPECT_THRESHOLD
       ? Math.max(maxLongSide, MAX_OCR_SPREAD_LONG_SIDE)
       : maxLongSide;
   const scale = Math.min(2.5, Math.max(1, effectiveMaxLongSide / longSide));
-  const viewport = page.getViewport({ scale });
+  const viewport = page.getViewport({ scale, rotation });
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(viewport.width));
   canvas.height = Math.max(1, Math.round(viewport.height));
@@ -727,10 +731,11 @@ async function defaultPdfRecognizePage(
 
 async function renderOcrPageWithFallback(
   page: PdfPageLike,
-  pageSize: { width: number; height: number } | undefined,
+  pageSize: PdfViewportLike | undefined,
   options: PdfImportOptions,
 ): Promise<{ width: number; height: number; canvas?: HTMLCanvasElement } | null> {
-  const renderer = options.renderOcrPage ?? defaultOcrPageRenderer;
+  const renderer = options.renderOcrPage ?? ((pdfPage, size) =>
+    defaultOcrPageRenderer(pdfPage, size, pageSize?.rotation));
   const initialLongSide = pageSize
     ? computeOcrTargetLongSide(pageSize.width, pageSize.height)
     : MAX_OCR_LONG_SIDE;
@@ -748,11 +753,12 @@ async function renderOcrPageWithFallback(
 async function recognizePdfPage(
   page: PdfPageLike,
   pageIndex: number,
-  pageSize: { width: number; height: number } | undefined,
+  pageSize: PdfViewportLike | undefined,
   options: PdfImportOptions,
   filterRuby: boolean,
 ): Promise<OcrPageResult> {
-  const renderer = options.renderOcrPage ?? defaultOcrPageRenderer;
+  const renderer = options.renderOcrPage ?? ((pdfPage, size) =>
+    defaultOcrPageRenderer(pdfPage, size, pageSize?.rotation));
   const initialLongSide = pageSize
     ? computeOcrTargetLongSide(pageSize.width, pageSize.height)
     : MAX_OCR_LONG_SIDE;
@@ -891,6 +897,7 @@ interface PdfProgressTracker {
 
 async function renderPdfCover(
   firstPage: PdfPageLike | null,
+  rotation: number | undefined,
   options: PdfImportOptions,
   tracker: PdfProgressTracker,
 ): Promise<EncodedImage | undefined> {
@@ -898,8 +905,9 @@ async function renderPdfCover(
   tracker.emit({ stage: 'cover', current: 1, total: 1 }, 93);
   await tracker.maybeYield(true);
   try {
-    const encoder = options.renderCover ?? defaultCoverEncoder;
-    const rendered = await encoder(firstPage);
+    const rendered = options.renderCover
+      ? await options.renderCover(firstPage)
+      : await defaultCoverEncoder(firstPage, rotation);
     return rendered ?? undefined;
   } catch {
     // A cover is nice to have; a render failure never fails the import.
@@ -1226,8 +1234,8 @@ export async function importPdf(
   const visualLines: VisualLine[] = [];
   let nonWhitespaceCount = 0;
   // Source layout measures: the first page's size, plus how much of the text is set in vertical fonts.
-  let pageSize: { width: number; height: number } | null = null;
-  const pageSizes = new Map<number, { width: number; height: number }>();
+  let pageSize: PdfViewportLike | null = null;
+  const pageSizes = new Map<number, PdfViewportLike>();
   let verticalCharCount = 0;
   let textCharCount = 0;
   const verticalGlyphWidths: number[] = [];
@@ -1255,14 +1263,14 @@ export async function importPdf(
     );
     await tracker.maybeYield();
     const page = await doc.getPage(pageNum);
+    const content = await page.getTextContent({ includeMarkedContent: true });
+    const rotation = pdfReadingRotation(content.items, content.styles, page.rotate);
+    const pageViewportSize = readPageSize(page, rotation);
     if (pageNum === 1) {
       firstPage = page;
-      pageSize = readPageSize(page);
+      pageSize = pageViewportSize;
     }
-    const pageViewportSize = readPageSize(page);
     if (pageViewportSize) pageSizes.set(pageIndex, pageViewportSize);
-
-    const content = await page.getTextContent({ includeMarkedContent: true });
     const styles: Record<string, PdfTextStyleLike> = content.styles ?? {};
     let currentItems: PdfTextItem[] = [];
     const lineStart = visualLines.length;
@@ -1292,7 +1300,7 @@ export async function importPdf(
       visualLines.push({ pageIndex, text, x, y, height, endX, rotated });
     };
 
-    for (const item of content.items) {
+    for (const item of pdfItemsInViewport(content.items, pageViewportSize)) {
       if (!item) continue;
       if (item.type === 'beginMarkedContent' || item.type === 'beginMarkedContentProps') {
         const sanitizedActual = typeof item.actualText === 'string' ? sanitizeText(item.actualText) : null;
@@ -1406,7 +1414,7 @@ export async function importPdf(
 
   type HybridOcrTarget = {
     pageIndex: number;
-    pageViewportSize: { width: number; height: number };
+    pageViewportSize: PdfViewportLike;
     mode: 'sparse' | 'invisible' | 'uncovered';
   };
   const ocrTargets: HybridOcrTarget[] = [];
@@ -1507,10 +1515,11 @@ export async function importPdf(
       try {
         const content = await page.getTextContent({ includeMarkedContent: true });
         const grouped = groupPdfTextContent(
-          content.items,
+          pdfItemsInViewport(content.items, pageViewportSize),
           content.styles,
           pageViewportSize.width,
           pageViewportSize.height,
+          pageViewportSize.rotation !== page.rotate,
         );
         const outsideBoxes = result.boxes.flatMap(box => keepOcrOutsidePdfText(box, result, grouped.groups));
         if (outsideBoxes.length > 0) {
@@ -1998,7 +2007,7 @@ export async function importPdf(
   // Cover: render page 1. A rendered cover replaces page-1 image extraction, so a full-page cover
   // scan is not stored twice.
   throwIfAborted(options.signal);
-  const cover = await renderPdfCover(firstPage, options, tracker);
+  const cover = await renderPdfCover(firstPage, pageSize?.rotation, options, tracker);
   if (!cover) warnings.push({ code: 'missing-cover' });
 
   // Image lines use the shared `￼img-N` shape, so ids are renumbered across pages.

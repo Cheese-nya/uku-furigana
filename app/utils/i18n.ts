@@ -431,6 +431,8 @@ export interface Translations {
 
   batchAddFiles: string;
   batchExportAll: string;
+  batchOriginalFormat: string;
+  batchImageAsText: string;
   batchStatusDone: string;
   batchStatusQueued: string;
   batchStatusFailed: string;
@@ -1254,6 +1256,8 @@ export const translations: Record<Locale, Translations> = {
 
     batchAddFiles: '添加文件',
     batchExportAll: '全部导出',
+    batchOriginalFormat: '按原格式',
+    batchImageAsText: '图片转为 TXT',
     batchStatusDone: '完成',
     batchStatusQueued: '排队中',
     batchStatusFailed: '无法读取',
@@ -1451,7 +1455,7 @@ export const translations: Record<Locale, Translations> = {
     readerPdfZoomFitPage: '整页适应',
     readerPdfZoomIn: '放大',
     readerPdfZoomOut: '缩小',
-    readerPdfLoadError: '无法渲染原始 PDF，已切换到文本重排视图',
+    readerPdfLoadError: '无法打开原版 PDF。请重新导入原文件。',
     readerPdfPasswordPrompt: '请输入 PDF 打开密码以查看原书排版',
     readerEpubLoadError: '无法渲染原始 EPUB，已切换到文本重排视图',
     readerEpubPrevSpine: '上一节',
@@ -2071,6 +2075,8 @@ export const translations: Record<Locale, Translations> = {
 
     batchAddFiles: 'Add Files',
     batchExportAll: 'Export All',
+    batchOriginalFormat: 'Original format',
+    batchImageAsText: 'Images as TXT',
     batchStatusDone: 'Done',
     batchStatusQueued: 'Queued',
     batchStatusFailed: 'Failed',
@@ -2268,7 +2274,7 @@ export const translations: Record<Locale, Translations> = {
     readerPdfZoomFitPage: 'Fit page',
     readerPdfZoomIn: 'Zoom in',
     readerPdfZoomOut: 'Zoom out',
-    readerPdfLoadError: 'Could not render original PDF; switched to reflowed text',
+    readerPdfLoadError: 'Could not open the original PDF. Please re-import the source file.',
     readerPdfPasswordPrompt: 'Enter PDF open password to view original pages',
     readerEpubLoadError: 'Could not render original EPUB; switched to reflowed text',
     readerEpubPrevSpine: 'Previous section',

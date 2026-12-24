@@ -31,6 +31,7 @@ export interface OcrLookupReadingHint {
 }
 
 export interface OriginalOcrSource {
+  pageAspectRatio?: number;
   pageKey: string;
   rasterize: (signal: AbortSignal) => Promise<HTMLCanvasElement>;
   image?: { element: Element; iframe: HTMLIFrameElement };
@@ -519,6 +520,12 @@ export function OriginalPageOcr({
         if (signal.aborted) return;
         let result = refresh ? null : await loadBookOcrPage(bookId, source.pageKey).catch(() => null);
         if (signal.aborted) return;
+        // Cached boxes from a sideways PDF belong to a different canvas.
+        // Allow pixel rounding between the import and reader raster sizes.
+        if (result && source.pageAspectRatio &&
+            Math.abs(result.pageWidth / result.pageHeight / source.pageAspectRatio - 1) > 0.02) {
+          result = null;
+        }
         const publish = (value: OcrPageResult) => {
           if (signal.aborted) return;
           foundText ||= pageBoxes(value, filterRuby).length > 0;
