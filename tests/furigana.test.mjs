@@ -23,6 +23,14 @@ before(async () => {
 const readingOf = text => annotateLine(text).tokens.map(token => token.ruby || token.surface).join('');
 const surfaceOf = text => annotateLine(text).tokens.map(token => token.surface).join('');
 
+test('补上分词后孤立的汉字读音，保留口语活用和已知复合词', () => {
+  assert.equal(readingOf('こう演中'), 'こうえんちゅう');
+  assert.equal(readingOf('渇'), 'かつ');
+  assert.equal(readingOf('違かった'), 'ちがかった');
+  assert.equal(readingOf('相違'), 'そうい');
+  assert.equal(readingOf('渇く'), 'かわく');
+});
+
 // pdf.js writes U+0000 for glyphs without a Unicode mapping (CID 0 / .notdef fonts); a PDF
 // opened on Android used to kill the whole annotation job with
 // `Cannot read properties of undefined (reading 'length')`.

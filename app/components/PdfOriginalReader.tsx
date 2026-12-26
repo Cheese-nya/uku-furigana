@@ -5,6 +5,7 @@ import React, {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -31,6 +32,8 @@ import {
   layoutPdfRubyPage,
   pdfItemsInViewport,
   pdfReadingRotation,
+  pdfRubySize,
+  PDF_PAGE_INSETS,
   pdfTextForAnnotation,
   lineForPage,
   pageForLine,
@@ -111,7 +114,7 @@ interface PdfPageLike {
   getOperatorList(): Promise<{ fnArray: number[]; argsArray: unknown[][] }>;
   getTextContent(params?: { includeMarkedContent?: boolean }): Promise<{
     items: PdfRawTextItem[];
-    styles?: Record<string, { vertical?: boolean }>;
+    styles?: Record<string, { vertical?: boolean; ascent?: number }>;
   }>;
   cleanup?: () => void;
 }
@@ -446,8 +449,10 @@ function PdfPageView({
           const meta = grouped.spanMetaByItemIndex.get(itemIdx);
           if (meta) {
             // PDF.js already applied the font ascent, text scaling and rotation to this span.
-            const rect = div.getBoundingClientRect();
-            if (textLayerBounds.width > 0 && textLayerBounds.height > 0 && rect.width > 0 && rect.height > 0) {
+            // Mobile font substitution can change the selectable span's box.
+            // Keep the original PDF cell for explicitly positioned glyphs.
+            const rect = meta.fixedGlyph ? null : div.getBoundingClientRect();
+            if (rect && textLayerBounds.width > 0 && textLayerBounds.height > 0 && rect.width > 0 && rect.height > 0) {
               if (!grouped.groups[meta.groupIndex]?.vertical) {
                 meta.sourceInline = { start: meta.xPct, size: meta.widthPct };
               }
@@ -538,7 +543,7 @@ function PdfPageView({
 
   // Separate effect for furigana annotation overlay so toggling showRuby / rubyType never re-renders PDF canvas
   useEffect(() => {
-    if (!shouldRender || !textState || !prefs.showRuby || !annotateText || textState.nonWhitespaceLength < 10) {
+    if (!shouldRender || !textState || !prefs.showRuby || !annotateText || !textState.nonWhitespaceLength) {
       return;
     }
 
@@ -552,7 +557,8 @@ function PdfPageView({
         const canvas = canvasRef.current;
         let pixels: ImageData | undefined;
         try {
-          if (canvas?.width && canvas.height && !renderTaskRef.current) {
+          if (canvas?.width && canvas.height && !renderTaskRef.current &&
+              validGroups.some(group => group.spans.some(span => !span.fixedGlyph && span.text.trim().length > 1))) {
             pixels = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
           }
         } catch {
@@ -565,6 +571,10 @@ function PdfPageView({
       if (context) context.font = '650 20px system-ui, "Noto Sans JP", sans-serif';
       const widths = new Map<string, number>();
       const items = layoutPdfRubyPage(validGroups, lines).map(overlay => {
+        // Upright kana advance by one em regardless of horizontal font metrics.
+        if (overlay.vertical && rubyType !== 'romaji') {
+          return { ...overlay, readingWidthEm: Array.from(overlay.ruby).length };
+        }
         let readingWidthEm = widths.get(overlay.ruby);
         if (readingWidthEm === undefined) {
           const width = context?.measureText(overlay.ruby).width ?? 0;
@@ -599,7 +609,7 @@ function PdfPageView({
       cancelled = true;
       abortCtrl.abort();
     };
-  }, [shouldRender, textState, prefs.showRuby, activeRubyKey, annotateText]);
+  }, [shouldRender, textState, prefs.showRuby, activeRubyKey, annotateText, rubyType]);
 
   const visibleTranslations = prefs.bilingual && shouldRender ? pageTranslations : [];
 
@@ -720,7 +730,14 @@ function PdfPageView({
   }] : [], [doc, pageNumber, ocrReady, ocrRotation, rawDims.width, rawDims.height]);
 
   return (
-    <div ref={setRef} data-pdf-page-wrapper={pageNumber} className="flex flex-col items-center">
+    <div ref={setRef} data-pdf-page-wrapper={pageNumber} className="flex shrink-0 flex-col items-center"
+      style={zoomMode !== 'fit-width' ? {
+        minHeight: containerSize.height,
+        paddingTop: PDF_PAGE_INSETS.top,
+        paddingBottom: PDF_PAGE_INSETS.bottom,
+        justifyContent: 'center',
+        scrollSnapAlign: zoomMode === 'fit-page' ? 'start' : undefined,
+      } : undefined}>
       <div
         data-testid={`pdf-page-${pageNumber}`}
         data-pdf-page={pageNumber}
@@ -730,6 +747,7 @@ function PdfPageView({
         style={{
           width: metrics.cssWidth,
           height: metrics.cssHeight,
+          marginBottom: zoomMode === 'fit-width' ? undefined : 0,
           ['--total-scale-factor' as string]: metrics.scale,
         }}
       >
@@ -740,23 +758,17 @@ function PdfPageView({
         {visibleRubyOverlays.length > 0 && (
           <div className="uku-pdf-ruby-layer" aria-hidden="true">
             {visibleRubyOverlays.map((ov, idx) => {
-              const inlinePx = ov.vertical ? metrics.cssHeight : metrics.cssWidth;
-              const crossPx = ov.vertical ? metrics.cssWidth : metrics.cssHeight;
-              const gap = ov.vertical ? 0.35 : 0.5;
-              const fontSize = Math.min(
-                22,
-                ov.fontHeightPt * metrics.scale * 0.60,
-                ov.crossRoomPct * crossPx / 100 - gap * 2,
-                ov.inlineRoomPct * inlinePx / 100 * 0.96 / ov.readingWidthEm,
-              );
-              if (fontSize < (ov.vertical ? 5 : 5.5)) return null;
+              const { size, gap } = pdfRubySize(ov, metrics, ov.readingWidthEm);
               return <ruby
                 key={`${pageNumber}-${idx}-${ov.surface}`}
                 className="uku-pdf-reading"
                 data-vertical={ov.vertical || undefined}
-                style={ov.vertical
-                  ? { left: `calc(${ov.crossAnchorPct}% + ${gap}px)`, top: `${ov.inlineCenterPct}%`, fontSize }
-                  : { left: `${ov.inlineCenterPct}%`, bottom: `calc(${100 - ov.crossAnchorPct}% + ${gap}px)`, fontSize }}
+                style={{
+                  ['--reading-scale' as string]: size / 20,
+                  ...(ov.vertical
+                    ? { left: `calc(${ov.crossAnchorPct}% + ${gap}px)`, top: `${ov.inlineCenterPct}%` }
+                    : { left: `${ov.inlineCenterPct}%`, bottom: `calc(${100 - ov.crossAnchorPct}% + ${gap}px)` }),
+                }}
               >
                 <rt>{ov.ruby}</rt>
               </ruby>;
@@ -858,13 +870,14 @@ export const PdfOriginalReader = forwardRef<PdfOriginalReaderHandle, PdfOriginal
     } | null>(null);
     const [passwordInput, setPasswordInput] = useState('');
     const [loadError, setLoadError] = useState('');
-    const [zoomMode, setZoomMode] = useState<PdfZoomMode>('fit-width');
+    const [zoomMode, setZoomMode] = useState<PdfZoomMode>('fit-page');
     const [containerSize, setContainerSize] = useState({ width: 800, height: 600 });
     const [visiblePages, setVisiblePages] = useState<number[]>([Math.max(1, initialPage)]);
     const [ocrControls, setOcrControls] = useState<HTMLDivElement | null>(null);
     const [currentPage, setCurrentPage] = useState<number>(Math.max(1, initialPage));
 
     const pageElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
+    const zoomAnchor = useRef<{ page: number; x: number; y: number } | null>(null);
     const didJumpInitialRef = useRef(false);
     const initialPageRef = useRef(initialPage);
     const onPageChangeRef = useRef(onPageChange);
@@ -1007,19 +1020,23 @@ export const PdfOriginalReader = forwardRef<PdfOriginalReaderHandle, PdfOriginal
         if (el && scroller) {
           const sRect = scroller.getBoundingClientRect();
           const eRect = el.getBoundingClientRect();
-          scroller.scrollTop += eRect.top - sRect.top - 16;
+          scroller.scrollTop += eRect.top - sRect.top - (zoomMode === 'fit-width' ? PDF_PAGE_INSETS.top : 0);
         } else if (el) {
           el.scrollIntoView({ block: 'start' });
         }
         setCurrentPage(target);
         setVisiblePages([target]);
       },
-      [pdfState, scrollerRef],
+      [pdfState, scrollerRef, zoomMode],
     );
 
     const turnPage = useCallback(
       (direction: -1 | 1) => {
         if (!pdfState) return;
+        if (zoomMode === 'fit-page' && !prefs.bilingual) {
+          jumpToPage(currentPage + direction);
+          return;
+        }
         const scroller = scrollerRef.current;
         if (scroller) {
           const step = Math.max(200, scroller.clientHeight * 0.85);
@@ -1030,7 +1047,7 @@ export const PdfOriginalReader = forwardRef<PdfOriginalReaderHandle, PdfOriginal
           jumpToPage(currentPage + direction);
         }
       },
-      [pdfState, scrollerRef, currentPage, jumpToPage],
+      [pdfState, scrollerRef, currentPage, jumpToPage, zoomMode, prefs.bilingual],
     );
 
     useImperativeHandle(
@@ -1134,9 +1151,53 @@ export const PdfOriginalReader = forwardRef<PdfOriginalReaderHandle, PdfOriginal
       }).scale;
     }, [zoomMode, pdfState, containerSize.width, containerSize.height]);
 
+    const changeZoom = (next: PdfZoomMode) => {
+      if (next === zoomMode) return;
+      const scroller = scrollerRef.current;
+      const page = pageElsRef.current.get(currentPage)?.querySelector('[data-pdf-page]');
+      if (scroller && page) {
+        const viewport = scroller.getBoundingClientRect();
+        const rect = page.getBoundingClientRect();
+        zoomAnchor.current = {
+          page: currentPage,
+          x: rect.width <= scroller.clientWidth ? 0.5 : (viewport.left + scroller.clientWidth / 2 - rect.left) / rect.width,
+          y: rect.height <= scroller.clientHeight ? 0.5 : (viewport.top + scroller.clientHeight / 2 - rect.top) / rect.height,
+        };
+      }
+      setZoomMode(next);
+    };
+
+    // Re-anchor after all preceding page placeholders have changed size.
+    useLayoutEffect(() => {
+      const scroller = scrollerRef.current;
+      if (!scroller || !pdfState) return;
+      const previousSnap = scroller.style.scrollSnapType;
+      if (zoomMode === 'fit-page' && !prefs.bilingual) scroller.style.scrollSnapType = 'y mandatory';
+      const anchor = zoomAnchor.current;
+      zoomAnchor.current = null;
+      if (anchor) {
+        const wrapper = pageElsRef.current.get(anchor.page);
+        const page = wrapper?.querySelector('[data-pdf-page]');
+        if (wrapper && page) {
+          const viewport = scroller.getBoundingClientRect();
+          const rect = page.getBoundingClientRect();
+          scroller.scrollLeft += rect.left - viewport.left + rect.width * anchor.x - scroller.clientWidth / 2;
+          if (zoomMode === 'fit-width') {
+            scroller.scrollTop += rect.top - viewport.top - PDF_PAGE_INSETS.top;
+          } else if (zoomMode === 'fit-page' || wrapper.offsetHeight <= scroller.clientHeight) {
+            scroller.scrollTop += wrapper.getBoundingClientRect().top - viewport.top;
+          } else {
+            scroller.scrollTop += rect.top - viewport.top + rect.height * anchor.y - scroller.clientHeight / 2;
+          }
+        }
+      }
+      return () => { scroller.style.scrollSnapType = previousSnap; };
+    }, [zoomMode, pdfState, prefs.bilingual, scrollerRef]);
+
     const stepZoom = (delta: number) => {
       const next = Math.max(0.25, Math.min(3.0, Math.round((zoomNumeric + delta) * 100) / 100));
-      setZoomMode(next);
+      if (delta < 0 && next >= zoomNumeric) return;
+      changeZoom(next);
     };
 
     const pageNumbers = useMemo(
@@ -1208,7 +1269,13 @@ export const PdfOriginalReader = forwardRef<PdfOriginalReaderHandle, PdfOriginal
     }
 
     return (
-      <div data-testid="pdf-original-reader" className="relative flex w-full flex-col items-center px-2 pb-[120px] pt-14 md:px-6">
+      <div data-testid="pdf-original-reader" className="relative flex w-max min-w-full flex-col items-center"
+        style={{
+          paddingInline: PDF_PAGE_INSETS.side,
+          paddingTop: zoomMode === 'fit-width' ? PDF_PAGE_INSETS.top : 0,
+          paddingBottom: zoomMode === 'fit-width' ? PDF_PAGE_INSETS.bottom : 0,
+          overflowAnchor: 'none',
+        }}>
         {/* Compact floating zoom & view controls */}
         <div
           data-testid="pdf-zoom-controls"
@@ -1238,10 +1305,10 @@ export const PdfOriginalReader = forwardRef<PdfOriginalReaderHandle, PdfOriginal
           </button>
           <button
             type="button"
-            onClick={() => setZoomMode(prev => (prev === 'fit-width' ? 'fit-page' : 'fit-width'))}
+            onClick={() => changeZoom(zoomMode === 'fit-page' ? 'fit-width' : 'fit-page')}
             className="h-7 rounded-full px-2 font-medium text-[var(--label-2)] hover:bg-[var(--item-hover)] hover:text-[var(--label)]"
           >
-            {zoomMode === 'fit-page' ? t.readerPdfZoomFitPage : t.readerPdfZoomFitWidth}
+            {zoomMode === 'fit-page' ? t.readerPdfZoomFitWidth : t.readerPdfZoomFitPage}
           </button>
           <div ref={setOcrControls} />
         </div>

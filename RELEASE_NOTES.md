@@ -1,3 +1,21 @@
+# 🎏 浮く Uku Furigana V2.1.1 发布说明 (Release Notes)
+
+## 更新内容
+
+- PDF 默认整页显示，为上下工具栏留出空间。上下滑动翻页，点「适合宽度」可切换到连续阅读。
+- 修复放大后无法查看页面左侧的问题。现在可以左右拖到页面两端，点「整页适应」即可回到当前页全貌。
+- 修复小屏幕上假名消失和竖排假名错位的问题。假名随正文缩放，并按原文位置和列间距排列。
+- 补充部分汉字和口语词形的读音。
+
+## English
+
+- PDFs now open one page at a time, with space for the toolbars. Swipe up or down to turn pages, or choose Fit width for continuous reading.
+- Fixed an issue that made the left edge of a zoomed page unreachable. Pan to either edge or choose Fit page to see the entire current page again.
+- Fixed missing furigana on small screens and misaligned readings in vertical text. Readings scale with the original text and fit between columns.
+- Added readings for some kanji and colloquial forms.
+
+---
+
 # 🎏 浮く Uku Furigana V2.1.0 发布说明 (Release Notes)
 
 ## 更新内容

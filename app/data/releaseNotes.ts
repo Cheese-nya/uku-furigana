@@ -12,6 +12,22 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '2.1.1',
+    date: '2026-12-26',
+    items: {
+      'zh-CN': [
+        'PDF 默认整页显示，上下滑动翻页。点「适合宽度」可切换到连续阅读。',
+        '放大后可以左右拖到页面两端。点「整页适应」即可回到当前页全貌。',
+        '修复小屏幕上假名消失和竖排假名错位的问题，补充部分汉字和口语词形的读音。',
+      ],
+      en: [
+        'PDFs now open one page at a time. Swipe up or down to turn pages, or choose Fit width for continuous reading.',
+        'Pan to either edge after zooming in. Choose Fit page to see the entire current page again.',
+        'Fixed missing furigana on small screens and misaligned readings in vertical text. Added readings for some kanji and colloquial forms.',
+      ],
+    },
+  },
+  {
     version: '2.1.0',
     date: '2026-12-24',
     items: {

@@ -994,17 +994,26 @@ html[data-glass-busy] .glass { -webkit-backdrop-filter: blur(12px) saturate(180%
   position: absolute;
   display: block;
   white-space: nowrap;
+  /* Lay out at a stable size, then scale around the PDF anchor. This avoids
+     browser minimum font sizes and accumulated rounding on long readings. */
+  font-size: 20px;
+  width: max-content;
+  height: max-content;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
   font-family: system-ui, "Noto Sans JP", sans-serif;
   font-weight: 650;
   line-height: 1;
   color: #162f4b;
   background: transparent;
-  transform: translateX(-50%);
+  transform-origin: center bottom;
+  transform: translateX(-50%) scale(var(--reading-scale));
 }
 
 .uku-pdf-reading[data-vertical="true"] {
   writing-mode: vertical-rl;
-  transform: translateY(-50%);
+  transform-origin: left center;
+  transform: translateY(-50%) scale(var(--reading-scale));
 }
 
 [data-reader-theme="night"] .uku-pdf-reading,

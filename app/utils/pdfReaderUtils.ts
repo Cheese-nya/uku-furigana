@@ -16,6 +16,9 @@ export interface PdfPageLayoutMetrics {
 const MIN_PDF_SCALE = 0.25;
 const MAX_PDF_SCALE = 3.0;
 const DEFAULT_MAX_CANVAS_DIM = 2400;
+// Leave space for the zoom controls above the page and the scrubber and
+// reader controls below it, even when the controls are temporarily hidden.
+export const PDF_PAGE_INSETS = { top: 56, bottom: 112, side: 8 };
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -32,24 +35,22 @@ export function computePdfPageLayout(params: {
 }): PdfPageLayoutMetrics {
   const pageW = Math.max(1, params.pageWidthPt || 595);
   const pageH = Math.max(1, params.pageHeightPt || 842);
-  const containerW = Math.max(200, params.containerWidth || 800);
-  const containerH = Math.max(240, params.containerHeight || 600);
+  const containerW = params.containerWidth || 800;
+  const containerH = params.containerHeight || 600;
+  const availableW = Math.max(1, containerW - PDF_PAGE_INSETS.side * 2);
 
   let rawScale = 1;
   if (params.zoomMode === 'fit-width') {
-    const padding = containerW >= 768 ? 48 : 16;
-    const availableW = Math.max(200, containerW - padding);
     const targetW = containerW >= 768 ? Math.min(availableW, 920) : availableW;
     rawScale = targetW / pageW;
   } else if (params.zoomMode === 'fit-page') {
-    const availableW = Math.max(200, containerW - 24);
-    const availableH = Math.max(240, containerH - 104);
+    const availableH = Math.max(1, containerH - PDF_PAGE_INSETS.top - PDF_PAGE_INSETS.bottom);
     rawScale = Math.min(availableW / pageW, availableH / pageH);
   } else {
     rawScale = Number.isFinite(params.zoomMode) && params.zoomMode > 0 ? params.zoomMode : 1;
   }
 
-  const scale = clamp(rawScale, MIN_PDF_SCALE, MAX_PDF_SCALE);
+  const scale = clamp(rawScale, typeof params.zoomMode === 'number' ? MIN_PDF_SCALE : 0, MAX_PDF_SCALE);
   const cssWidth = Math.max(1, Math.round(pageW * scale));
   const cssHeight = Math.max(1, Math.round(pageH * scale));
 
@@ -300,6 +301,8 @@ export interface PdfTextSpanMeta {
   /** Inline glyph boundaries for the original UTF-16 offsets of this text item. */
   inlineGlyphEdges?: number[];
   sourceInline?: { start: number; size: number };
+  /** An individually positioned upright glyph already has an exact PDF cell. */
+  fixedGlyph?: boolean;
 }
 
 export interface PdfTextGroup {
@@ -449,7 +452,7 @@ function positionedColumnGlyphs(items: PdfRawTextItem[]): Set<number> {
 
 export function groupPdfTextContent(
   items: PdfRawTextItem[],
-  styles: Record<string, { vertical?: boolean }> | undefined,
+  styles: Record<string, { vertical?: boolean; ascent?: number }> | undefined,
   pageWidthPt: number,
   pageHeightPt: number,
   sidewaysColumns = false,
@@ -496,10 +499,12 @@ export function groupPdfTextContent(
       (sidewaysColumns && Array.from(text.trim()).length === 1);
 
     const rawW = typeof item.width === 'number' && item.width > 0 ? item.width : 0;
-    const widthPt = isVertSpan ? Math.max(fontHeightPt, rawW || fontHeightPt) : Math.max(fontHeightPt * 0.35, rawW);
+    const fixedGlyph = isVertSpan && !styleVertical && !rotatedVertical && Array.from(text.trim()).length === 1;
+    const widthPt = isVertSpan ? fontHeightPt : Math.max(fontHeightPt * 0.35, rawW);
     const heightPt = isVertSpan ? Math.max(fontHeightPt, rawW || fontHeightPt) : fontHeightPt;
 
-    const yTopPt = clamp(safeH - yBottomPt - heightPt * 0.85, 0, Math.max(0, safeH - heightPt * 0.2));
+    const ascent = fixedGlyph && item.fontName ? styles?.[item.fontName]?.ascent : undefined;
+    const yTopPt = clamp(safeH - yBottomPt - heightPt * (ascent ?? 0.85), 0, Math.max(0, safeH - heightPt * 0.2));
     const xPct = clamp((xPt / safeW) * 100, 0, 100);
     const yPct = clamp((yTopPt / safeH) * 100, 0, 100);
     const widthPct = clamp((widthPt / safeW) * 100, 0.2, 100);
@@ -568,6 +573,7 @@ export function groupPdfTextContent(
       groupIndex: currentGroup!.groupIndex,
       startOffset,
       endOffset,
+      ...(fixedGlyph ? { fixedGlyph: true } : {}),
     };
 
     currentGroup!.spans.push(meta);
@@ -615,6 +621,7 @@ export function alignPdfTextToInk(groups: readonly PdfTextGroup[], pixels?: Imag
   for (const group of groups) {
     const { vertical } = group;
     for (const span of group.spans) {
+      if (span.fixedGlyph) continue;
       const normalized = pdfTextForAnnotation(span.text);
       const text = normalized.text.trim();
       if (!text) continue;
@@ -727,6 +734,18 @@ export interface PdfRubyPlacement extends PdfRubyOverlayToken {
   inlineRoomPct: number;
   crossAnchorPct: number;
   crossRoomPct: number;
+}
+
+// Use the same fractions of a glyph at every zoom. Fixed pixel gaps and
+// minimum font sizes would remove entire columns at phone scale.
+export function pdfRubySize(placement: PdfRubyPlacement, metrics: PdfPageLayoutMetrics, readingWidthEm: number) {
+  const { vertical, fontHeightPt, crossRoomPct, inlineRoomPct } = placement;
+  const inline = inlineRoomPct * (vertical ? metrics.cssHeight : metrics.cssWidth) / 100;
+  const cross = crossRoomPct * (vertical ? metrics.cssWidth : metrics.cssHeight) / 100;
+  const em = fontHeightPt * metrics.scale;
+  const gap = Math.min(em * 0.04, cross * 0.06);
+  const size = Math.min(22, em * 0.6, cross - 2 * gap, inline * 0.96 / readingWidthEm);
+  return { size, gap };
 }
 
 // Cross coordinates increase towards the reading: upwards in horizontal text

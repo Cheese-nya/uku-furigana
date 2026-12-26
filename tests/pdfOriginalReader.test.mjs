@@ -4,6 +4,8 @@ import { loadTypescript } from './loadTypescript.mjs';
 
 const {
   computePdfPageLayout,
+  PDF_PAGE_INSETS,
+  pdfRubySize,
   computeVisiblePageWindow,
   pageForLine,
   lineForPage,
@@ -51,8 +53,8 @@ test('computePdfPageLayout handles fit-width, fit-page, zoom clamping, DPR cap, 
     zoomMode: 'fit-page',
     devicePixelRatio: 1,
   });
-  assert.equal(fitPage.scale, 0.6);
-  assert.equal(fitPage.cssHeight, 600);
+  assert.equal(fitPage.scale, 0.536);
+  assert.equal(fitPage.cssHeight, 536);
 
   const tooSmall = computePdfPageLayout({
     pageWidthPt: 600,
@@ -75,6 +77,16 @@ test('computePdfPageLayout handles fit-width, fit-page, zoom clamping, DPR cap, 
   assert.equal(tooBig.scale, 3.0);
   assert.ok(tooBig.canvasHeight <= 2400, `canvasHeight ${tooBig.canvasHeight} <= 2400`);
   assert.ok(tooBig.outputScale < 2, 'outputScale shrinks to respect maxCanvasDim');
+});
+
+test('fit page leaves both toolbars clear even when the sheet needs less than 25% zoom', () => {
+  for (const [containerWidth, containerHeight] of [[390, 844], [844, 390], [790, 920]]) {
+    for (const [pageWidthPt, pageHeightPt] of [[842, 595], [595, 842], [2400, 3600]]) {
+      const layout = computePdfPageLayout({ pageWidthPt, pageHeightPt, containerWidth, containerHeight, zoomMode: 'fit-page' });
+      assert.ok(layout.cssWidth + 2 * PDF_PAGE_INSETS.side <= containerWidth);
+      assert.ok(layout.cssHeight + PDF_PAGE_INSETS.top + PDF_PAGE_INSETS.bottom <= containerHeight);
+    }
+  }
 });
 
 test('computeVisiblePageWindow computes render and keep overscan sets cleanly', () => {
@@ -238,6 +250,30 @@ test('positioned Japanese glyphs form a vertical column even when PDF.js marks e
   assert.equal(groups.length, 1);
   assert.equal(groups[0].vertical, true);
   assert.equal(groups[0].text, '吾輩は猫である');
+});
+
+test('small vertical readings stay centered on PDF cells and inside the gutter as zoom changes', () => {
+  const column = x => Array.from('心臓の音', (str, i) => ({
+    str, width: 10, height: 10, fontName: 'jp', hasEOL: true,
+    transform: [10, 0, 0, 10, x, 595 - 146 - i * 10],
+  }));
+  const { groups } = groupPdfTextContent([...column(744), ...column(729)], { jp: { ascent: 0.88 } }, 842, 595, true);
+  const line = { tokens: [
+    { surface: '心臓', ruby: 'しんぞう', hasKanji: true }, { surface: 'の' }, { surface: '音', ruby: 'おと', hasKanji: true },
+  ] };
+  alignPdfTextToInk(groups);
+  assert.ok(groups.every(group => group.spans.every(span => span.fixedGlyph && !span.inlineGlyphEdges)));
+  const placements = layoutPdfRubyPage(groups, [line, line]);
+  assert.equal(placements.length, 4);
+  const dense = placements[2];
+  assert.ok(Math.abs(dense.inlineCenterPct * 5.95 - 147.2) < 0.01);
+  for (const zoomMode of [0.46, 0.91, 1.55, 3]) {
+    const metrics = computePdfPageLayout({ pageWidthPt: 842, pageHeightPt: 595, containerWidth: 405, containerHeight: 870, zoomMode });
+    const { size, gap } = pdfRubySize(dense, metrics, dense.ruby.length);
+    assert.ok(size > 4 * zoomMode);
+    assert.ok(size + 2 * gap <= dense.crossRoomPct * metrics.cssWidth / 100 + 1e-6);
+    assert.ok(size * dense.ruby.length < dense.inlineRoomPct * metrics.cssHeight / 100);
+  }
 });
 
 test('PDF OCR keeps image text while removing parts already covered by selectable text', () => {

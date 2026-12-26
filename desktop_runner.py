@@ -29,7 +29,7 @@ from desktop_pixiv import DesktopPixivSession
 
 
 # Version of the running build; the packaging script can override it.
-APP_VERSION = os.environ.get('UKU_APP_VERSION', '').strip() or '2.1.0'
+APP_VERSION = os.environ.get('UKU_APP_VERSION', '').strip() or '2.1.1'
 
 LOG_FORMAT = '%(asctime)s %(levelname)s %(name)s: %(message)s'
 LOG_FILENAME = 'uku.log'

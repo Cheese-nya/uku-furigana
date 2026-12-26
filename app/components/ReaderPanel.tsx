@@ -781,7 +781,7 @@ export function ReaderPanel({
         onPointerCancel={() => { tapGesture.current.cancel(); validTap.current = false; }}
         onContextMenu={() => { tapGesture.current.cancel(); validTap.current = false; }}
         onWheel={navigation.pause} onKeyDown={navigation.pause} onScroll={isVertical || isOriginalActive ? undefined : handleScroll} onClick={isOriginalActive || sourceLoading ? undefined : handleCanvasClick}
-        className={activeEpubSource ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'min-h-0 flex-1 overflow-y-auto overscroll-contain'}>
+        className={activeEpubSource ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'min-h-0 flex-1 overflow-auto overscroll-contain'}>
         {sourceLoading ? (
           <div className="grid min-h-[60vh] place-items-center px-6 text-center">
             <p className="text-sm text-[var(--label-2)]">{t.readerLoadingOriginal}</p>

@@ -128,6 +128,7 @@ export const KANJI_READINGS: Record<string, string> = {
   '技術': 'ぎじゅつ', '力': 'ちから', '能力': 'のうりょく', '限界': 'げんかい',
   '今日': 'きょう', '明日': 'あした', '昨日': 'きのう', '今度': 'こんど',
   '配音': 'はいおん', '練習': 'れんしゅう', '仮名': 'かな', '假名': 'かな',
+  '演': 'えん', '渇': 'かつ',
   '注音': 'ちゅうおん', '版本': 'はんほん', '配音台本': 'はいおんだいほん',
   '日文': 'にちぶん', '脚本': 'きゃくほん', '音响': 'おんきょう', '音響': 'おんきょう',
   '私': 'わたし', '僕': 'ぼく', '俺': 'おれ', '君': 'きみ', '人': 'ひと',
@@ -393,6 +394,11 @@ export function disambiguateToken(
   const nextToken = i < allTokens.length - 1 ? allTokens[i + 1] : null;
   const followingTokens = (count: number) =>
     allTokens.slice(i + 1, i + 1 + count).map(token => token.surface_form).join('');
+
+  // Colloquial inflections can leave the stem alone as an unknown token.
+  if (!reading && surface === '違' && /^(かっ|くな|くて)/.test(followingTokens(2))) {
+    reading = 'ちが';
+  }
 
   // 1. 辛い (からい vs つらい)
   if (surface === '辛い') {
